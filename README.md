@@ -53,7 +53,8 @@ While `vulkan_rt.image()` contains the complete, crisp 3D scene (`docs/color_rt_
 - `RADV_PS4_RASTER=0` and `RADV_DEBUG=nofastclears,nodcc,syncshaders` (`v01.08`–`v01.09`): no change.
 - `GetDumpPipeline` / `OpImageFetch` on `VK_FORMAT_R8G8B8A8_UNORM` (`v01.13`): replaced with `vkCmdCopyImageToBuffer` -> SSBO -> EDRAM; still uniform solid flickering (color shifted from `0xFFC97400` to `0xFFC83396` due to ~76 KB `va32_heap` shift).
 - Mesa 26.0.8 compiled with Clang 23 vs Clang 21 (`v01.15`): rebuilt Mesa 26.0.8 cleanly with **Homebrew `llvm@21` (Clang 21.1.8)** + fresh `/data/R3HD/mesa_cache_c21`; still uniform `0xFFC976DC`.
-- `edram_buffer_` + `resolve_fast_32bpp_1x2xmsaa_cs` (`v01.16`): implemented a direct 1-pass `vkCmdCopyImageToBuffer` -> GLSL compute shader (`direct_color_resolve_32bpp_cs`) into `shared_memory_`; still flickering identically (either the `dump_rectangles_.size() == 1` guard fell back to the old path, or the issue is shared in `descriptor_set_dest` / `VulkanTextureCache` / `IssueSwap`).
+- `edram_buffer_` + `resolve_fast_32bpp_1x2xmsaa_cs` (`v01.16`): implemented a direct 1-pass `vkCmdCopyImageToBuffer` -> GLSL compute shader (`direct_color_resolve_32bpp_cs`) into `shared_memory_`; still flickering identically.
+- `VulkanSharedMemory::GetUsageMasks()` `VK_ACCESS_SHADER_WRITE_BIT` fix from `Gears-of-War-2-PS4` (`v01.17`, stock `render_target_cache.cpp` + Clang 21.1.8 Mesa 26.0.8): still displays solid orange/purple (`frame300.ppm` = uniform `#B679B9`).
 
 ---
 
