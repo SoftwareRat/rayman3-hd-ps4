@@ -1,0 +1,23 @@
+census of 2 frames: 106 draws, 7.0 resolves a frame
+     66.5/frame  draw msaa1 c0=k_8_8_8_8 depth=kD24S8
+     48.5/frame  tex ps type2 k_DXT4_5 512x512 frac exp0 signs00 linear
+     35.0/frame  draw msaa1 c0=k_8_8_8_8
+     35.0/frame  tex ps type2 k_DXT1 512x512 frac exp0 signs00 linear
+     24.0/frame  tex ps type2 k_8_8_8_8 1280x720 frac exp0 signs00 tiled
+      8.0/frame  tex ps type2 k_24_8 1024x1024 frac exp0 signs00 tiled
+      7.0/frame  tex ps type2 k_DXT1 256x256 frac exp0 signs00 linear
+      5.0/frame  tex ps type2 k_DXT1 1024x1024 frac exp0 signs00 linear
+      2.0/frame  draw msaa1 depth=kD24S8
+      2.0/frame  draw msaa4 c0=k_8_8_8_8 c1=k_8_8_8_8 c2=k_8_8_8_8 c3=k_8_8_8_8 depth=kD24S8
+      2.0/frame  resolve c0 k_8_8_8_8 msaa1 -> k_8_8_8_8 number0 bias0 1280x720 at 17DCF000
+      2.0/frame  tex ps type2 k_8_8 128x128 frac exp0 signs00 linear
+      1.0/frame  draw msaa4 depth=kD24S8
+      1.0/frame  resolve c0 k_8_8_8_8 msaa1 -> k_8_8_8_8 number0 bias0 1280x720 +clear color at 1EAE1000
+      1.0/frame  resolve c0 k_8_8_8_8 msaa1 -> k_8_8_8_8 number0 bias0 1280x720 at 1EAE1000
+      1.0/frame  resolve c0 k_8_8_8_8 msaa1 -> k_8_8_8_8 number0 bias0 1280x720 at 1F6F8000
+      1.0/frame  resolve depth kD24S8 msaa1 -> k_8_8_8_8 number0 bias0 1024x1024 at 1E349000
+      1.0/frame  resolve depth kD24S8 msaa1 -> k_8_8_8_8 number0 bias0 1280x720 at 1E749000
+      1.0/frame  tex ps type0 k_DXT1 512x512 frac exp0 signs00 linear
+      1.0/frame  tex ps type2 k_8_8_8_8 256x256 frac exp0 signs00 linear
+      1.0/frame  tex ps type2 k_DXT4_5 1024x256 frac exp0 signs00 linear
+      1.0/frame  tex ps type2 k_DXT4_5 256x256 frac exp0 signs00 linear

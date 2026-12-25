@@ -1,0 +1,9 @@
+out/
+build/
+*.pkg
+*.bin
+*.xex
+*.oelf
+*.log
+*.ppm
+.DS_Store
