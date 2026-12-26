@@ -14,6 +14,7 @@
 #include <rex/system/gpu_plugin.h>
 
 #if defined(__PS4__)
+#include <orbis/SystemService.h>
 #include <ps4_kit.h>
 #include <ps4_kit_diag.h>
 #include <thread>
@@ -60,6 +61,37 @@ class R3hdApp : public rex::ReXApp {
     if (!rex::cvar::HasNonDefaultValue("gpu_allow_invalid_fetch_constants")) {
       rex::cvar::SetFlagByName("gpu_allow_invalid_fetch_constants", "true");
     }
+    // Enable native DualShock 4 vibration (and reactive lightbar LED).
+    if (!rex::cvar::HasNonDefaultValue("input_vibracion")) {
+      rex::cvar::SetFlagByName("input_vibracion", "true");
+    }
+#if defined(__PS4__)
+    // Match the PS4 system language automatically, falling back to English (1).
+    if (!rex::cvar::HasNonDefaultValue("user_language")) {
+      int32_t ps4_lang = -1;
+      uint32_t xlang = 1;  // XLanguage::kEnglish
+      if (sceSystemServiceParamGetInt(ORBIS_SYSTEM_SERVICE_PARAM_ID_LANG, &ps4_lang) == 0) {
+        switch (ps4_lang) {
+          case ORBIS_SYSTEM_PARAM_LANG_JAPANESE:      xlang = 2;  break;
+          case ORBIS_SYSTEM_PARAM_LANG_GERMAN:        xlang = 3;  break;
+          case ORBIS_SYSTEM_PARAM_LANG_FRENCH:
+          case ORBIS_SYSTEM_PARAM_LANG_FRENCH_CA:     xlang = 4;  break;
+          case ORBIS_SYSTEM_PARAM_LANG_SPANISH:
+          case ORBIS_SYSTEM_PARAM_LANG_SPANISH_LA:    xlang = 5;  break;
+          case ORBIS_SYSTEM_PARAM_LANG_ITALIAN:       xlang = 6;  break;
+          case ORBIS_SYSTEM_PARAM_LANG_KOREAN:        xlang = 7;  break;
+          case ORBIS_SYSTEM_PARAM_LANG_CHINESE_T:     xlang = 8;  break;
+          case ORBIS_SYSTEM_PARAM_LANG_PORTUGUESE_PT:
+          case ORBIS_SYSTEM_PARAM_LANG_PORTUGUESE_BR: xlang = 9;  break;
+          case ORBIS_SYSTEM_PARAM_LANG_CHINESE_S:     xlang = 10; break;
+          case ORBIS_SYSTEM_PARAM_LANG_POLISH:        xlang = 11; break;
+          case ORBIS_SYSTEM_PARAM_LANG_RUSSIAN:       xlang = 12; break;
+          default:                                    xlang = 1;  break;  // English fallback
+        }
+      }
+      rex::cvar::SetFlagByName("user_language", std::to_string(xlang));
+    }
+#endif
   }
 
   void OnPostInitLogging() override {

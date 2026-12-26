@@ -1,7 +1,0 @@
-r000_1EAE1000_k_8_8_8_8_1280x720.bin address=1EAE1000 length=3768320 format=k_8_8_8_8 format_id=6 pitch=1280 height=720 endian=2 number=0 exp_bias=0 swap=1 source=c0_k_8_8_8_8_bias0 msaa=1 clear_color=0 clear_depth=0
-r001_1E749000_k_8_8_8_8_1280x720.bin address=1E749000 length=3768320 format=k_8_8_8_8 format_id=6 pitch=1280 height=720 endian=2 number=0 exp_bias=0 swap=1 source=depth_kD24S8 msaa=1 clear_color=0 clear_depth=0
-r002_1E349000_k_8_8_8_8_1024x1024.bin address=1E349000 length=4194304 format=k_8_8_8_8 format_id=6 pitch=1024 height=1024 endian=2 number=0 exp_bias=0 swap=0 source=depth_kD24S8 msaa=1 clear_color=0 clear_depth=0
-r003_1EAE1000_k_8_8_8_8_1280x720.bin address=1EAE1000 length=3768320 format=k_8_8_8_8 format_id=6 pitch=1280 height=720 endian=2 number=0 exp_bias=0 swap=1 source=c0_k_8_8_8_8_bias0 msaa=1 clear_color=1 clear_depth=0
-r004_17DCF000_k_8_8_8_8_1280x720.bin address=17DCF000 length=3768320 format=k_8_8_8_8 format_id=6 pitch=1280 height=720 endian=2 number=0 exp_bias=0 swap=1 source=c0_k_8_8_8_8_bias0 msaa=1 clear_color=0 clear_depth=0
-r005_17DCF000_k_8_8_8_8_1280x720.bin address=17DCF000 length=3768320 format=k_8_8_8_8 format_id=6 pitch=1280 height=720 endian=2 number=0 exp_bias=0 swap=1 source=c0_k_8_8_8_8_bias0 msaa=1 clear_color=0 clear_depth=0
-r006_1F6F8000_k_8_8_8_8_1280x720.bin address=1F6F8000 length=3768320 format=k_8_8_8_8 format_id=6 pitch=1280 height=720 endian=0 number=0 exp_bias=0 swap=1 source=c0_k_8_8_8_8_bias0 msaa=1 clear_color=0 clear_depth=0

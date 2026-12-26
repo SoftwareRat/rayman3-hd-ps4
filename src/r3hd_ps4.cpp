@@ -17,4 +17,5 @@ __attribute__((constructor(101))) static void r3hd_ps4_early_env() {
 
 extern "C" void ps4_kit_configure_heap(ps4_kit_heap_options* options) {
   options->log_tag = "r3hd";
+  options->source_order = PS4_KIT_HEAP_DIRECT_FIRST;
 }

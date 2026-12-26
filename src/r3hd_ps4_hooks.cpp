@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <ctime>
+#include <sched.h>
 #include <unistd.h>
 
 #include <rex/logging.h>
@@ -17,8 +18,10 @@ void M2ObjectCallA(PPCRegister&, PPCRegister&, PPCRegister&) {}
 void M2ObjectCallB(PPCRegister&, PPCRegister&, PPCRegister&) {}
 void M2ObjectRead(PPCRegister&, PPCRegister&, PPCRegister&) {}
 
-// M11 GPU wait step: yield briefly after 256 consecutive spin polls so other
-// threads and the RADV GPU submission thread never starve on PS4 Jaguar cores.
+// M11 GPU wait step: on PS4 Orbis OS, usleep(100) rounds up to a full ~1.04 ms
+// kernel tick, which turned 1800-iteration fence polls into 1.835 s freezes!
+// Yield cleanly with sched_yield() first so the command-processor core runs
+// immediately (~2 us), and only sleep briefly if genuinely stalled > 4096 polls.
 void M11GpuWaitStep(PPCRegister&) {
   static std::atomic<unsigned long long> sleeps{0};
   thread_local long long last_ns = 0;
@@ -27,13 +30,16 @@ void M11GpuWaitStep(PPCRegister&) {
   clock_gettime(CLOCK_MONOTONIC, &ts);
   const long long now_ns =
       static_cast<long long>(ts.tv_sec) * 1000000000LL + static_cast<long long>(ts.tv_nsec);
-  if (now_ns - last_ns > 200000LL) streak = 0;
+  if (now_ns - last_ns > 500000LL) streak = 0;
   last_ns = now_ns;
-  if (++streak <= 256) return;
-  usleep(100);
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  last_ns =
-      static_cast<long long>(ts.tv_sec) * 1000000000LL + static_cast<long long>(ts.tv_nsec);
+  ++streak;
+  if (streak <= 64) return;
+  if (streak <= 4096) {
+    sched_yield();
+    return;
+  }
+  usleep(500);
+  streak = 0;
   auto n = ++sleeps;
   if ((n & (n - 1)) == 0) REXLOG_INFO("R3HD-PS4: M11 gpu_wait sleeps={}", n);
 }
