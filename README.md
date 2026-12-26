@@ -1,6 +1,6 @@
 # Rayman 3 HD — PlayStation 4 Port
 
-A native **PlayStation 4 (Orbis OS / GoldHEN)** static recompilation port of **Rayman 3 HD** (Xbox 360 XBLA), built on [MysteriousAeon/rayman3-hd-recompiled](https://github.com/MysteriousAeon/rayman3-hd-recompiled), [ReXGlue](https://github.com/rexglue/rexglue-sdk) and Mesa RADV (GCN GFX7 / Liverpool).
+A native **PlayStation 4 (Orbis OS / GoldHEN)** static recompilation port of **Rayman 3 HD** (Xbox 360 XBLA), built on [MysteriousAeon/rayman3-hd-recompiled](https://github.com/MysteriousAeon/rayman3-hd-recompiled), [ReXGlue](https://github.com/rexglue/rexglue-sdk), [ps4-kit](https://github.com/iHaiDeeZ/ps4-kit), and Mesa RADV (GCN GFX7 / Liverpool).
 
 > **Legal Notice:** This repository contains **only** the PS4 host wrapper, build scripts, SDK/toolchain patches, and asset-patching tools. **No copyrighted game files, XEX binaries, assets, recompiled game C++, or `.pkg` files are included.** You must supply your own legally obtained copy of *Rayman 3 HD* (Xbox 360 XBLA, Title ID `5841123F`).
 
@@ -53,7 +53,7 @@ All SDK fixes are consolidated in [`patches/sdk-r3hd-ps4.patch`](patches/sdk-r3h
 ## Repository Layout
 
 ```text
-├── CMakeLists.txt               # PS4 cross-compile build (OpenOrbis + Clang)
+├── CMakeLists.txt               # PS4 cross-compile build (OpenOrbis + Clang + ps4-kit)
 ├── prepare_ps4_tree.py          # Stages recompiled C++ sources from rayman3-hd-recompiled
 ├── src/
 │   ├── main_ps4.cpp             # PS4 entry point
@@ -117,5 +117,5 @@ All SDK fixes are consolidated in [`patches/sdk-r3hd-ps4.patch`](patches/sdk-r3h
 
 - [MysteriousAeon/rayman3-hd-recompiled](https://github.com/MysteriousAeon/rayman3-hd-recompiled) — Xbox 360 static recompilation analysis, hooks, and Rayman 3 HD engine research
 - [ReXGlue](https://github.com/rexglue/rexglue-sdk) & [Xenia](https://github.com/xenia-canary/xenia-canary) — Xbox 360 kernel, XMA2 audio, and Xenos Vulkan GPU runtime
-- [ps4-kit](https://github.com/ps4-kit/ps4-kit) & Mesa RADV — PlayStation 4 Orbis runtime, WSI, and GCN GFX7 Vulkan driver
+- [ps4-kit](https://github.com/iHaiDeeZ/ps4-kit) & Mesa RADV — PlayStation 4 Orbis runtime, WSI, and GCN GFX7 Vulkan driver
 - **Ubisoft Montpellier** — Original *Rayman 3: Hoodlum Havoc* / *Rayman 3 HD*
