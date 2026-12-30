@@ -15,6 +15,7 @@
 
 #if defined(__PS4__)
 #include <orbis/SystemService.h>
+#include <rex/input/ps4/r3hd_ps4_trophies.h>
 #include <ps4_kit.h>
 #include <ps4_kit_diag.h>
 #include <thread>
@@ -65,6 +66,10 @@ class R3hdApp : public rex::ReXApp {
     if (!rex::cvar::HasNonDefaultValue("input_vibracion")) {
       rex::cvar::SetFlagByName("input_vibracion", "true");
     }
+    // Enable native PS4 Trophy unlock toast notifications.
+    if (!rex::cvar::HasNonDefaultValue("logros_aviso_en_pantalla")) {
+      rex::cvar::SetFlagByName("logros_aviso_en_pantalla", "true");
+    }
 #if defined(__PS4__)
     // Match the PS4 system language automatically, falling back to English (1).
     if (!rex::cvar::HasNonDefaultValue("user_language")) {
@@ -90,6 +95,7 @@ class R3hdApp : public rex::ReXApp {
         }
       }
       rex::cvar::SetFlagByName("user_language", std::to_string(xlang));
+      rex::r3hd_ps4_trophies::SetGerman(xlang == 3);
     }
 #endif
   }

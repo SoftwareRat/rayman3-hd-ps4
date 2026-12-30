@@ -22,6 +22,7 @@ Verified on **real PlayStation 4 hardware (GoldHEN)**:
     - **Throttle Copter (Yellow Can):** Bright Sun Yellow `(255, 235, 15)`
   - Native PS4 button prompts (`×`, `○`, `□`, `△`, `L1`, `R1`, `L2`, `R2`, `OPT`) and PlayStation controller diagram via [`tools/patch_ps4_prompts.py`](tools/patch_ps4_prompts.py).
 - **Automatic PS4 System Language:** Queries `sceSystemServiceParamGetInt(ORBIS_SYSTEM_SERVICE_PARAM_ID_LANG)` and maps directly to Rayman 3 HD's language setting (English fallback).
+- **Native PlayStation 4 Trophies:** Replaces Xbox 360 achievement calls (`XGIUserWriteAchievements`, `XamShowAchievementsUI`, `XamShowAchievementsUIEx`, `XamShowAchievementDetailsUI`) with a full PlayStation Trophy system covering all 12 Rayman 3 HD trophies (1 Gold, 4 Silver, 7 Bronze) mapped 1-to-1 from the title's IDs (`1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 15`), complete with a PS4-style top-left slide-in notification banner, procedural metallic Trophy cup icons, persistent progress under `/data/R3HD/profiles/achievements/5841123F.toml`, and a Trophy Collection overlay toggled with **`L3 + R3`**.
 - **Working Save / Load System:** Profiles and saves persist cleanly under `/data/R3HD/profiles/`.
 - **Clean Exit to PS4 Home Menu:** Selecting Exit returns cleanly to the PS4 OS via `sceSystemServiceLoadExec("exit")` without crashing.
 
