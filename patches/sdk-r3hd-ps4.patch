@@ -265,16 +265,23 @@ index 0000000..61d3877
 +}  // namespace rex::r3hd_ps4_lightbar
 diff --git a/include/rex/input/ps4/r3hd_ps4_trophies.h b/include/rex/input/ps4/r3hd_ps4_trophies.h
 new file mode 100644
-index 0000000..9e80741
+index 0000000..dadb9b4
 --- /dev/null
 +++ b/include/rex/input/ps4/r3hd_ps4_trophies.h
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,208 @@
 +#pragma once
 +
 +#include <atomic>
 +#include <cstdint>
++#include <cstdio>
 +#include <functional>
 +#include <mutex>
++
++#if defined(__PS4__)
++#include <orbis/Sysmodule.h>
++#include <orbis/UserService.h>
++#include <orbis/libkernel.h>
++#endif
 +
 +namespace rex::r3hd_ps4_trophies {
 +
@@ -286,28 +293,29 @@ index 0000000..9e80741
 +
 +struct TrophyMeta {
 +  uint32_t x360_id;
++  int32_t ps4_trophy_id;  // 0..11 for sceNpTrophyUnlockTrophy
 +  const char* name;
 +  const char* description;
 +  Grade grade;
 +};
 +
 +// Complete Rayman 3 HD (5841123F) PlayStation Trophy list.
-+// IDs verified 1-to-1 against ArcadeInfo.xml & ACH_01..ACH_12.png:
++// Xbox 360 IDs verified 1-to-1 against ArcadeInfo.xml & ACH_01..ACH_12.png:
 +//   1 = ACH_01, 2 = ACH_02, 3 = ACH_03, 4 = ACH_04, 5 = ACH_05, 6 = ACH_06,
 +//   8 = ACH_07, 9 = ACH_08, 10 = ACH_09, 11 = ACH_10, 12 = ACH_11, 15 = ACH_12.
 +inline constexpr TrophyMeta kTrophies[12] = {
-+    {1, "Where is my Andy?", "Complete all the chapters.", Grade::kBronze},
-+    {2, "Perfection needs no arms", "Complete every chapter with a perfect score.", Grade::kGold},
-+    {3, "Hero of the Teensies", "Save every Teensie in the game.", Grade::kBronze},
-+    {4, "Pest control", "Find and get the bonus score of every Matuvu.", Grade::kSilver},
-+    {5, "Flower power", "Find and get the bonus score of every Tribelle.", Grade::kSilver},
-+    {6, "Green's so in", "Get all the Green Jewels.", Grade::kSilver},
-+    {8, "Coin-op gamer", "Unlock and play all the arcade games.", Grade::kBronze},
-+    {9, "Hands on the prize", "Retrieve Rayman's hands from Globox.", Grade::kBronze},
-+    {10, "Taste All the Superpowers", "Collect every superpower.", Grade::kBronze},
-+    {11, "Patience pays off", "Watch the real ending.", Grade::kBronze},
-+    {12, "Junior Journalist", "Take your first picture in the game.", Grade::kBronze},
-+    {15, "Disco Trip Master", "Complete any disco trip without retrying.", Grade::kSilver},
++    {1, 0, "Where is my Andy?", "Complete all the chapters.", Grade::kBronze},
++    {2, 1, "Perfection needs no arms", "Complete every chapter with a perfect score.", Grade::kGold},
++    {3, 2, "Hero of the Teensies", "Save every Teensie in the game.", Grade::kBronze},
++    {4, 3, "Pest control", "Find and get the bonus score of every Matuvu.", Grade::kSilver},
++    {5, 4, "Flower power", "Find and get the bonus score of every Tribelle.", Grade::kSilver},
++    {6, 5, "Green's so in", "Get all the Green Jewels.", Grade::kSilver},
++    {8, 6, "Coin-op gamer", "Unlock and play all the arcade games.", Grade::kBronze},
++    {9, 7, "Hands on the prize", "Retrieve Rayman's hands from Globox.", Grade::kBronze},
++    {10, 8, "Taste All the Superpowers", "Collect every superpower.", Grade::kBronze},
++    {11, 9, "Patience pays off", "Watch the real ending.", Grade::kBronze},
++    {12, 10, "Junior Journalist", "Take your first picture in the game.", Grade::kBronze},
++    {15, 11, "Disco Trip Master", "Complete any disco trip without retrying.", Grade::kSilver},
 +};
 +
 +inline constexpr size_t kTrophyCount = sizeof(kTrophies) / sizeof(kTrophies[0]);
@@ -370,6 +378,103 @@ index 0000000..9e80741
 +  }
 +  if (cb) cb();
 +}
++
++#if defined(__PS4__)
++// Official Sony libSceNpTrophy.sprx runtime bridge.
++// When valid sce_sys/npbind.dat, sce_sys/nptitle.dat, and sce_sys/trophy/trophy00.trp
++// are present in the PKG, unlocks go directly through the PS4 OS trophy subsystem.
++// Otherwise, the exact Orbis error code is returned and callers fall back cleanly
++// to the in-game PS4 Trophy toast & L3+R3 Trophy Collection overlay.
++struct NativeNpTrophy {
++  using FnCreateContext = int32_t (*)(int32_t* context, int32_t user_id, uint32_t service_label,
++                                      uint64_t options);
++  using FnCreateHandle = int32_t (*)(int32_t* handle);
++  using FnRegisterContext = int32_t (*)(int32_t context, int32_t handle, uint64_t options);
++  using FnUnlockTrophy = int32_t (*)(int32_t context, int32_t handle, int32_t trophy_id,
++                                     int32_t* platinum_id);
++
++  std::mutex mutex;
++  bool attempted = false;
++  bool ready = false;
++  int32_t last_rc = 0;
++  int32_t context = -1;
++  int32_t handle = -1;
++  FnCreateContext create_context = nullptr;
++  FnCreateHandle create_handle = nullptr;
++  FnRegisterContext register_context = nullptr;
++  FnUnlockTrophy unlock_trophy = nullptr;
++
++  bool EnsureInitialized() {
++    std::lock_guard<std::mutex> lock(mutex);
++    if (attempted) return ready;
++    attempted = true;
++
++    sceSysmoduleLoadModule(ORBIS_SYSMODULE_NP_TROPHY);
++
++    char path[128] = {};
++    const char* word = sceKernelGetFsSandboxRandomWord();
++    std::snprintf(path, sizeof(path), "/%s/common/lib/libSceNpTrophy.sprx", word ? word : "system");
++    const int mod = sceKernelLoadStartModule(path, 0, nullptr, 0, nullptr, nullptr);
++    if (mod < 0) {
++      last_rc = mod;
++      return false;
++    }
++
++    if (sceKernelDlsym(mod, "sceNpTrophyCreateContext",
++                       reinterpret_cast<void**>(&create_context)) != 0 ||
++        sceKernelDlsym(mod, "sceNpTrophyCreateHandle",
++                       reinterpret_cast<void**>(&create_handle)) != 0 ||
++        sceKernelDlsym(mod, "sceNpTrophyRegisterContext",
++                       reinterpret_cast<void**>(&register_context)) != 0 ||
++        sceKernelDlsym(mod, "sceNpTrophyUnlockTrophy",
++                       reinterpret_cast<void**>(&unlock_trophy)) != 0) {
++      last_rc = -1;
++      return false;
++    }
++
++    OrbisUserServiceLoginUserIdList users{};
++    int32_t user_id = -1;
++    if (sceUserServiceGetLoginUserIdList(&users) == 0) {
++      for (int i = 0; i < ORBIS_USER_SERVICE_MAX_LOGIN_USERS; ++i) {
++        if (users.userId[i] != -1) {
++          user_id = users.userId[i];
++          break;
++        }
++      }
++    }
++    if (user_id < 0) {
++      last_rc = -2;
++      return false;
++    }
++
++    last_rc = create_context(&context, user_id, 0, 0);
++    if (last_rc < 0) return false;
++
++    last_rc = create_handle(&handle);
++    if (last_rc < 0) return false;
++
++    last_rc = register_context(context, handle, 0);
++    if (last_rc < 0) return false;
++
++    ready = true;
++    return true;
++  }
++
++  int32_t Unlock(int32_t ps4_trophy_id, int32_t* plat_id_out = nullptr) {
++    if (!EnsureInitialized()) return last_rc;
++    std::lock_guard<std::mutex> lock(mutex);
++    int32_t plat_id = -1;
++    const int32_t rc = unlock_trophy(context, handle, ps4_trophy_id, &plat_id);
++    if (plat_id_out) *plat_id_out = plat_id;
++    return rc;
++  }
++};
++
++inline NativeNpTrophy& Native() {
++  static NativeNpTrophy n;
++  return n;
++}
++#endif
 +
 +}  // namespace rex::r3hd_ps4_trophies
 diff --git a/include/rex/m4_seh.h b/include/rex/m4_seh.h
@@ -3707,7 +3812,7 @@ index ae7e3ce..7e17a19 100644
  
  PS4InputDriver::Slot* PS4InputDriver::FindSlot(DeviceId id) {
 diff --git a/src/kernel/xam/apps/xgi_app.cpp b/src/kernel/xam/apps/xgi_app.cpp
-index 2b222da..7368ef3 100644
+index 2b222da..4e44341 100644
 --- a/src/kernel/xam/apps/xgi_app.cpp
 +++ b/src/kernel/xam/apps/xgi_app.cpp
 @@ -12,6 +12,9 @@
@@ -3720,14 +3825,25 @@ index 2b222da..7368ef3 100644
  
  namespace rex {
  namespace kernel {
-@@ -84,7 +87,16 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
+@@ -84,7 +87,27 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
          auto* base = memory_->TranslateVirtual(achievements_ptr);
          for (uint32_t i = 0; i < achievement_count; ++i) {
            uint32_t id = memory::load_and_swap<uint32_t>(base + i * kEntryStride + kEntryIdOffset);
 +#if defined(__PS4__)
 +          if (const auto* trophy = rex::r3hd_ps4_trophies::FindById(id)) {
-+            REXKRNL_INFO("[PS4-Trophy] Earned: {} ({}) [id={}]", trophy->name,
-+                         rex::r3hd_ps4_trophies::GradeName(trophy->grade), id);
++            int32_t plat_id = -1;
++            const int32_t trc =
++                rex::r3hd_ps4_trophies::Native().Unlock(trophy->ps4_trophy_id, &plat_id);
++            if (trc == 0) {
++              REXKRNL_INFO("[PS4-NpTrophy] Unlocked OS trophy #{} '{}' ({}) plat={}",
++                           trophy->ps4_trophy_id, trophy->name,
++                           rex::r3hd_ps4_trophies::GradeName(trophy->grade), plat_id);
++            } else {
++              REXKRNL_INFO(
++                  "[PS4-NpTrophy] sceNpTrophy rc=0x{:08X} for #{} '{}' ({}) -> using in-game toast",
++                  static_cast<uint32_t>(trc), trophy->ps4_trophy_id, trophy->name,
++                  rex::r3hd_ps4_trophies::GradeName(trophy->grade));
++            }
 +          } else {
 +            REXKRNL_INFO("[PS4-Trophy] Earned unknown trophy id={} ({})", id, i);
 +          }
