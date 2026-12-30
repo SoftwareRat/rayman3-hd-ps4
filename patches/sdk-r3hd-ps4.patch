@@ -265,10 +265,10 @@ index 0000000..61d3877
 +}  // namespace rex::r3hd_ps4_lightbar
 diff --git a/include/rex/input/ps4/r3hd_ps4_trophies.h b/include/rex/input/ps4/r3hd_ps4_trophies.h
 new file mode 100644
-index 0000000..dadb9b4
+index 0000000..e39f656
 --- /dev/null
 +++ b/include/rex/input/ps4/r3hd_ps4_trophies.h
-@@ -0,0 +1,208 @@
+@@ -0,0 +1,243 @@
 +#pragma once
 +
 +#include <atomic>
@@ -281,6 +281,7 @@ index 0000000..dadb9b4
 +#include <orbis/Sysmodule.h>
 +#include <orbis/UserService.h>
 +#include <orbis/libkernel.h>
++extern "C" void ps4_boot_trace(const char*) __attribute__((weak));
 +#endif
 +
 +namespace rex::r3hd_ps4_trophies {
@@ -397,6 +398,7 @@ index 0000000..dadb9b4
 +  bool attempted = false;
 +  bool ready = false;
 +  int32_t last_rc = 0;
++  const char* last_step = "init";
 +  int32_t context = -1;
 +  int32_t handle = -1;
 +  FnCreateContext create_context = nullptr;
@@ -409,17 +411,37 @@ index 0000000..dadb9b4
 +    if (attempted) return ready;
 +    attempted = true;
 +
-+    sceSysmoduleLoadModule(ORBIS_SYSMODULE_NP_TROPHY);
++    // On retail/GoldHEN firmware, dynamically loading libSceNpTrophy.sprx via
++    // sceKernelLoadStartModule kills the process without a signal under this
++    // homebrew PAID unless explicitly opted in via /data/R3HD/try_nptrophy.
++    FILE* flag = std::fopen("/data/R3HD/try_nptrophy", "rb");
++    if (!flag) {
++      last_step = "disabled_fallback";
++      last_rc = 0;
++      return false;
++    }
++    std::fclose(flag);
 +
++    auto trace = [](const char* s, int32_t rc = 0) {
++      if (!ps4_boot_trace) return;
++      char buf[128];
++      std::snprintf(buf, sizeof(buf), "nptrophy: %s (rc=0x%08X)", s, static_cast<uint32_t>(rc));
++      ps4_boot_trace(buf);
++    };
++
++    last_step = "load_sprx";
 +    char path[128] = {};
 +    const char* word = sceKernelGetFsSandboxRandomWord();
 +    std::snprintf(path, sizeof(path), "/%s/common/lib/libSceNpTrophy.sprx", word ? word : "system");
++    trace("load_sprx begin");
 +    const int mod = sceKernelLoadStartModule(path, 0, nullptr, 0, nullptr, nullptr);
++    trace("load_sprx end", mod);
 +    if (mod < 0) {
 +      last_rc = mod;
 +      return false;
 +    }
 +
++    last_step = "dlsym";
 +    if (sceKernelDlsym(mod, "sceNpTrophyCreateContext",
 +                       reinterpret_cast<void**>(&create_context)) != 0 ||
 +        sceKernelDlsym(mod, "sceNpTrophyCreateHandle",
@@ -429,9 +451,11 @@ index 0000000..dadb9b4
 +        sceKernelDlsym(mod, "sceNpTrophyUnlockTrophy",
 +                       reinterpret_cast<void**>(&unlock_trophy)) != 0) {
 +      last_rc = -1;
++      trace("dlsym failed", last_rc);
 +      return false;
 +    }
 +
++    last_step = "get_user";
 +    OrbisUserServiceLoginUserIdList users{};
 +    int32_t user_id = -1;
 +    if (sceUserServiceGetLoginUserIdList(&users) == 0) {
@@ -444,18 +468,29 @@ index 0000000..dadb9b4
 +    }
 +    if (user_id < 0) {
 +      last_rc = -2;
++      trace("get_user failed", last_rc);
 +      return false;
 +    }
 +
++    last_step = "create_context";
++    trace("create_context begin");
 +    last_rc = create_context(&context, user_id, 0, 0);
++    trace("create_context end", last_rc);
 +    if (last_rc < 0) return false;
 +
++    last_step = "create_handle";
++    trace("create_handle begin");
 +    last_rc = create_handle(&handle);
++    trace("create_handle end", last_rc);
 +    if (last_rc < 0) return false;
 +
++    last_step = "register_context";
++    trace("register_context begin");
 +    last_rc = register_context(context, handle, 0);
++    trace("register_context end", last_rc);
 +    if (last_rc < 0) return false;
 +
++    last_step = "ok";
 +    ready = true;
 +    return true;
 +  }
