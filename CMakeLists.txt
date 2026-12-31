@@ -59,9 +59,58 @@ target_include_directories(r3hd PRIVATE "${R3HD_TREE}" "${CMAKE_CURRENT_SOURCE_D
 target_link_libraries(r3hd PRIVATE r3hd_recomp rex::runtime)
 target_compile_options(r3hd PRIVATE -ffp-contract=off -fno-strict-aliasing)
 
+option(R3HD_NATIVE_RENDERER "Enable Rayman 3 HD v2.0.0 Plume native Vulkan renderer" ON)
+
+if(R3HD_NATIVE_RENDERER)
+    set(R3NR_ROOT "/Users/softwarerat/.gemini/antigravity/scratch/rayman3-hd-recompiled")
+    set(R3NR "${R3NR_ROOT}/tools/native_renderer")
+    set(R3NR_EXT "${R3NR_ROOT}/external")
+    set(R3NR_SHADER_DIR "/Users/softwarerat/.gemini/antigravity/scratch/r3hd-ps4-build/native_shaders")
+    include("${R3NR_SHADER_DIR}/shaders.cmake")
+
+    add_library(r3_plume STATIC
+        "${R3NR_EXT}/plume/plume_vulkan.cpp"
+    )
+    target_include_directories(r3_plume PUBLIC
+        "${R3NR_EXT}/plume"
+        "${R3NR_EXT}/plume/contrib/volk"
+        "${R3NR_EXT}/plume/contrib/Vulkan-Headers/include"
+        "${R3NR_EXT}/plume/contrib/VulkanMemoryAllocator/include"
+    )
+    target_include_directories(r3_plume PRIVATE
+        "${PS4_KIT_DIR}/gpu"
+        "${PS4_MESA_SRC}/include"
+    )
+    target_compile_options(r3_plume PRIVATE -Wno-error -Wno-unused-function -ffp-contract=off -fno-strict-aliasing)
+
+    set(R3NR_SOURCES
+        guest_hooks renderer texture_decode app_bridge baked_occlusion block_compression
+        level_geometry occlusion_bake occlusion_tracer scene_skip texture_replacement
+        title_shaders gpu_vulkan platform_linux
+    )
+    list(TRANSFORM R3NR_SOURCES PREPEND "${R3NR}/src/")
+    list(TRANSFORM R3NR_SOURCES APPEND ".cpp")
+    list(APPEND R3NR_SOURCES "${R3NR}/sdk/r3_null_graphics.cpp")
+
+    target_sources(r3hd PRIVATE ${R3NR_SOURCES} ${R3NR_SHADER_SOURCES})
+    target_include_directories(r3hd PRIVATE
+        "${R3NR}/src"
+        "${R3NR_EXT}"
+        "${R3NR_SHADER_DIR}"
+        "${REXSDK_DIR}/thirdparty/stb"
+        "${REXSDK_DIR}/thirdparty/xxHash"
+    )
+    target_compile_definitions(r3hd PRIVATE R3HD_NATIVE_RENDERER=1 NOMINMAX WIN32_LEAN_AND_MEAN)
+    set_source_files_properties(${R3NR_SOURCES} PROPERTIES
+        COMPILE_OPTIONS "-Wno-error;-Wno-unused-function;-ffp-contract=off;-fno-strict-aliasing"
+    )
+    target_link_libraries(r3hd PRIVATE r3_plume)
+    message(STATUS "r3hd-ps4: v2.0.0 Plume native Vulkan renderer ENABLED")
+endif()
+
 rexglue_configure_target(r3hd GPU_PLUGINS xenos)
 ps4_kit_link_mesa(r3hd)
 ps4_kit_app(r3hd)
 # Pull in libc getaddrinfo when PS4_KIT_NETFS is OFF so __real_getaddrinfo is never left as an import.
 target_link_options(r3hd PRIVATE --undefined=getaddrinfo)
-target_link_libraries(r3hd PRIVATE -lkernel_sys)
+target_link_libraries(r3hd PRIVATE -lkernel_sys -lSceNpTrophy -lSceSaveData)

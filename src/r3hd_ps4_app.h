@@ -15,11 +15,16 @@
 
 #if defined(__PS4__)
 #include <orbis/SystemService.h>
+#include <rex/input/ps4/r3hd_ps4_padspk.h>
 #include <rex/input/ps4/r3hd_ps4_trophies.h>
 #include <ps4_kit.h>
 #include <ps4_kit_diag.h>
 #include <thread>
 #include <unistd.h>
+#endif
+
+#if defined(R3HD_NATIVE_RENDERER)
+#include "app_bridge.h"
 #endif
 
 void R3hdSwirlInitialize();
@@ -52,7 +57,13 @@ class R3hdApp : public rex::ReXApp {
   }
 
   void OnPreSetup(rex::RuntimeConfig& config) override {
-    if (config.gpu_plugin.empty()) {
+#if defined(R3HD_NATIVE_RENDERER)
+    if (!rex::cvar::HasNonDefaultValue("r3hd_renderer")) {
+      rex::cvar::SetFlagByName("r3hd_renderer", "plume");
+    }
+    r3port::Configure(config);
+#endif
+    if (!config.graphics && config.gpu_plugin.empty()) {
       config.gpu_plugin = "xenos";
     }
     // Run full XBLA title (bit 0 of license_mask) instead of trial mode.
@@ -96,6 +107,7 @@ class R3hdApp : public rex::ReXApp {
       }
       rex::cvar::SetFlagByName("user_language", std::to_string(xlang));
       rex::r3hd_ps4_trophies::SetGerman(xlang == 3);
+      rex::r3hd_ps4_padspk::SetLanguage(xlang);
     }
 #endif
   }
@@ -127,5 +139,31 @@ class R3hdApp : public rex::ReXApp {
   void OnPostSetup() override {
     REXLOG_INFO("R3HD-PS4: runtime initialized (RADV_PS4_RASTER={})",
                 std::getenv("RADV_PS4_RASTER") ? std::getenv("RADV_PS4_RASTER") : "unset");
+#if defined(__PS4__)
+    std::error_code ec;
+    if (std::filesystem::exists("/data/R3HD/try_nptrophy", ec)) {
+      const bool tr_ok = rex::r3hd_ps4_trophies::Native().EnsureInitialized();
+      REXLOG_INFO("[PS4-NpTrophy] Startup register: ok={} step={} rc=0x{:08X}",
+                  tr_ok ? "true" : "false", rex::r3hd_ps4_trophies::Native().last_step,
+                  static_cast<uint32_t>(rex::r3hd_ps4_trophies::Native().last_rc));
+    } else {
+      REXLOG_INFO("[PS4-NpTrophy] Disabled by default (create /data/R3HD/try_nptrophy to test). "
+                  "Using in-game PS4 Trophy toast & L3+R3 overlay.");
+    }
+#endif
   }
+
+#if defined(R3HD_NATIVE_RENDERER)
+  std::unique_ptr<rex::ui::ImmediateDrawer> OnCreateImmediateDrawer() override {
+    return r3port::CreateDrawer(window(), app_context());
+  }
+
+  void OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) override {
+    r3port::AttachOverlays(drawer);
+  }
+
+  void OnShutdown() override {
+    r3port::Shutdown();
+  }
+#endif
 };
