@@ -33,6 +33,7 @@
 namespace rex::r3hd_ps4_savedata {
 
 inline constexpr const char* kSaveDirName = "RAYMAN3SAVE";
+inline constexpr const char* kRuntimeProfileDir = "/data/R3HD/profiles/B13EBABEBABEBABE/5841123F";
 inline constexpr uint64_t kSaveBlocks = 256u;  // 256 * 32 KiB = 8 MiB (saves + photos + settings)
 inline constexpr uint32_t kErrSysmoduleAlreadyLoaded = 0x805A1002u;
 inline constexpr uint32_t kErrSaveDataAlreadyInited1 = 0x809F0001u;
@@ -230,7 +231,7 @@ inline bool LoadFromNativePS4(bool* out_speaker_enabled = nullptr) {
     const uint32_t code = static_cast<uint32_t>(mrc);
     if (code == kErrSaveDataNotFound) {
       // Fresh PS4 user: wipe runtime staging dir so another user's saves never leak in.
-      const std::filesystem::path dst_prof("/data/R3HD/profiles/B13EBABEBABEBABE/5841123F");
+      const std::filesystem::path dst_prof(kRuntimeProfileDir);
       std::error_code wec;
       std::filesystem::remove_all(dst_prof, wec);
       std::filesystem::create_directories(dst_prof, wec);
@@ -250,7 +251,7 @@ inline bool LoadFromNativePS4(bool* out_speaker_enabled = nullptr) {
   }
 
   const std::filesystem::path src_root(res.mountPathName);
-  const std::filesystem::path dst_prof("/data/R3HD/profiles/B13EBABEBABEBABE/5841123F");
+  const std::filesystem::path dst_prof(kRuntimeProfileDir);
   std::error_code ec;
 
   // Read ds4_speaker.cfg from the user's SaveData container.
@@ -377,7 +378,7 @@ inline bool SyncToNativePS4(const char* subtitle_hint = nullptr) {
   }
 
   // Mirror /data/R3HD/profiles/B13EBABEBABEBABE/5841123F into container AND prune deleted files.
-  const std::filesystem::path src_prof("/data/R3HD/profiles/B13EBABEBABEBABE/5841123F");
+  const std::filesystem::path src_prof(kRuntimeProfileDir);
   const std::filesystem::path dst_prof = dst_root / "5841123F";
   std::error_code ec;
   std::set<std::string> live_rel;

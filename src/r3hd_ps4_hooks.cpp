@@ -317,11 +317,8 @@ bool SettingsMenuActivate(PPCRegister&) { return false; }
 void SettingsMenuHideSave(PPCRegister&, PPCRegister&) {}
 
 // Clean PS4 exit / quit-menu handler (invoked from compacted p=10 / p=27 switches).
-extern "C" void R3hdPs4LogMenuSelect(uint32_t type, uint32_t idx) {
-  REXLOG_INFO("[DS4-Menu] Select type={} idx={}", type, idx);
-}
+extern "C" void R3hdPs4LogMenuSelect(uint32_t, uint32_t) {}
 extern "C" void R3hdPs4ExitToHome() {
-  REXLOG_INFO("[DS4-Menu] Exit Game selected on title menu -> exit(0)");
   exit(0);
 }
 
@@ -418,34 +415,8 @@ extern "C" void sub_821E21B0(PPCContext& ctx, uint8_t* base) {
   sub_821D1BE8(call, base);
 }
 
-// Debug menu level warp hook (L3 + R3 -> Debug / Test).
-// Wraps sub_821C3538 (runs every frame during scene rendering on the main game thread)
-// and safely forwards any queued level name into the engine's own sub_82102CA8 loader.
 extern "C" void __imp__sub_821C3538(PPCContext&, uint8_t*);
-extern "C" void sub_82102CA8(PPCContext&, uint8_t*);
-
 extern "C" void sub_821C3538(PPCContext& ctx, uint8_t* base) {
-  static uint64_t calls = 0;
-  if ((calls++ % 300) == 0) {
-    REXLOG_INFO("R3HD-PS4 DEBUG_WARP: sub_821C3538 heartbeat calls={} r1={:08X} pending={}",
-                calls, ctx.r1.u32,
-                rex::r3hd_ps4_lightbar::State().level_warp_requested.load(std::memory_order_relaxed));
-  }
-  char level[32]{};
-  if (rex::r3hd_ps4_lightbar::TakePendingLevelWarp(level, sizeof(level)) && base &&
-      ctx.r1.u32 > 0x1000u) {
-    REXLOG_INFO("R3HD-PS4 DEBUG_WARP: requesting level='{}'", level);
-    const size_t len = std::strlen(level);
-    const uint32_t name_addr = ctx.r1.u32 - 64u;
-    std::memcpy(base + name_addr, level, len + 1);
-    const PPCContext saved = ctx;
-    ctx.r1.u32 -= 256u;
-    ctx.r3.u64 = name_addr;
-    ctx.r4.u64 = 0;
-    sub_82102CA8(ctx, base);
-    ctx = saved;
-    REXLOG_INFO("R3HD-PS4 DEBUG_WARP: sub_82102CA8 returned for '{}'", level);
-  }
   __imp__sub_821C3538(ctx, base);
 }
 

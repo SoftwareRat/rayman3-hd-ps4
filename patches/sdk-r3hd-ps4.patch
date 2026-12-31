@@ -3308,7 +3308,7 @@ index eae7392..56cda79 100644
      case Usage::kTransferDestination:
        stage_mask = VK_PIPELINE_STAGE_TRANSFER_BIT;
 diff --git a/src/input/ps4/ps4_input_driver.cpp b/src/input/ps4/ps4_input_driver.cpp
-index ae7e3ce..daba158 100644
+index ae7e3ce..428ed49 100644
 --- a/src/input/ps4/ps4_input_driver.cpp
 +++ b/src/input/ps4/ps4_input_driver.cpp
 @@ -12,6 +12,10 @@
@@ -3356,16 +3356,15 @@ index ae7e3ce..daba158 100644
        }
      }
    }
-@@ -240,8 +255,68 @@ void PS4InputDriver::Poll(Slot& slot) {
+@@ -238,10 +253,64 @@ void PS4InputDriver::Poll(Slot& slot) {
+     slot.state_changed = true;
+   }
  
-   constexpr uint32_t kCombo = ORBIS_PAD_BUTTON_L3 | ORBIS_PAD_BUTTON_R3;
-   const bool combo = (d.buttons & kCombo) == kCombo;
+-  constexpr uint32_t kCombo = ORBIS_PAD_BUTTON_L3 | ORBIS_PAD_BUTTON_R3;
+-  const bool combo = (d.buttons & kCombo) == kCombo;
 -  if (combo && !slot.combo_held) g_menu_combo = true;
-+  if (combo && !slot.combo_held) {
-+    g_menu_combo = true;
-+    rex::r3hd_ps4_trophies::RequestToggleOverlay();
-+  }
-   slot.combo_held = combo;
+-  slot.combo_held = combo;
++  // L3+R3 debug overlay disabled in release build.
 +
 +  // Request a 256x128 Plume snapshot for Rayman 3 HD Album photos (P_COO0 etc.)
 +  // whenever the player presses Square (shutter) or L2 (photo mode).
@@ -4128,7 +4127,7 @@ index 53b8c0b..039372b 100644
  
  }  // namespace rex::ui
 diff --git a/src/ui/overlay/achievements_overlay.cpp b/src/ui/overlay/achievements_overlay.cpp
-index e886a88..b1480f5 100644
+index e886a88..86130ff 100644
 --- a/src/ui/overlay/achievements_overlay.cpp
 +++ b/src/ui/overlay/achievements_overlay.cpp
 @@ -1,12 +1,6 @@
@@ -4209,7 +4208,7 @@ index e886a88..b1480f5 100644
  AchievementsOverlayDialog::AchievementsOverlayDialog(ImGuiDrawer* imgui_drawer,
                                                       ImmediateDrawer* immediate_drawer,
                                                       rex::Runtime* runtime,
-@@ -33,6 +81,242 @@ ImmediateTexture* AchievementsOverlayDialog::GetIcon(
+@@ -33,6 +81,120 @@ ImmediateTexture* AchievementsOverlayDialog::GetIcon(
  }
  
  void AchievementsOverlayDialog::OnDraw(ImGuiIO& io) {
@@ -4320,128 +4319,6 @@ index e886a88..b1480f5 100644
 +    ImGui::EndChild();
 +    ImGui::EndTabItem();
 +      }
-+      if (ImGui::BeginTabItem(de ? "Debug / Test" : "Debug / Test")) {
-+        auto& st = rex::r3hd_ps4_lightbar::State();
-+        const uint32_t world = st.current_world.load(std::memory_order_relaxed);
-+        const int game_power = st.power_code.load(std::memory_order_relaxed);
-+        int ov = st.override_code.load(std::memory_order_relaxed);
-+        bool ov_blink = st.override_blink.load(std::memory_order_relaxed);
-+
-+        ImGui::Spacing();
-+        ImGui::TextColored(ImVec4(0.55f, 0.78f, 1.0f, 1.0f),
-+                           "%s", de ? "Spiel-Status" : "Game Status");
-+        ImGui::Text("%s: %u   |   Level: %s   |   Power-Up: %d",
-+                    de ? "Welt" : "World", world,
-+                    st.current_level[0] ? st.current_level : "-", game_power);
-+        ImGui::Spacing();
-+        ImGui::Separator();
-+        ImGui::Spacing();
-+
-+        ImGui::TextColored(ImVec4(0.55f, 0.78f, 1.0f, 1.0f),
-+                           "%s", de ? "DualShock 4 Lightbar-Test" : "DualShock 4 Lightbar Test");
-+        struct LedBtn { const char* label; int code; };
-+        const LedBtn btns[] = {
-+            {de ? "Auto (Spiel)" : "Auto (Game)", -1},
-+            {"Rayman Default (Lila)", 5},
-+            {"Vortex (Grün)", 0},
-+            {"Heavy Metal Fist (Rot)", 4},
-+            {"LockJaw (Blau)", 2},
-+            {"Shock Rocket (Orange)", 3},
-+            {"Throttle Copter (Gelb)", 1},
-+        };
-+        for (int i = 0; i < 7; ++i) {
-+          if (i == 2 || i == 4 || i == 6) ImGui::SameLine();
-+          const bool active = (ov == btns[i].code);
-+          if (active) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.48f, 0.90f, 1.0f));
-+          if (ImGui::Button(btns[i].label, ImVec2(240.0f, 36.0f))) {
-+            ov = btns[i].code;
-+            st.override_code.store(ov, std::memory_order_relaxed);
-+          }
-+          if (active) ImGui::PopStyleColor();
-+        }
-+        ImGui::Spacing();
-+        if (ImGui::Checkbox(de ? "Warn-Blinken testen (mit gewählter Farbe)"
-+                               : "Test warning blink (with selected color)",
-+                            &ov_blink)) {
-+          st.override_blink.store(ov_blink, std::memory_order_relaxed);
-+        }
-+        rex::r3hd_ps4_lightbar::Rgb cur{};
-+        rex::r3hd_ps4_lightbar::DesiredColor(cur);
-+        ImGui::Spacing();
-+        ImGui::Text("Aktuelle LED: rgb(%u, %u, %u)", cur.r, cur.g, cur.b);
-+        ImGui::Spacing();
-+        ImGui::Separator();
-+        ImGui::Spacing();
-+
-+        {
-+          auto& nt = rex::r3hd_ps4_trophies::Native();
-+          ImGui::TextColored(ImVec4(0.55f, 0.78f, 1.0f, 1.0f),
-+                             "%s", de ? "PS4 Trophäen (libSceNpTrophy)" : "PS4 Trophies (libSceNpTrophy)");
-+          ImGui::Text("Status: %s  |  step=%s  |  rc=0x%08X",
-+                      nt.ready ? "READY" : "NOT READY", nt.last_step,
-+                      static_cast<uint32_t>(nt.last_rc));
-+          if (ImGui::Button(de ? "libSceNpTrophy init + Test-Trophäe"
-+                               : "Init libSceNpTrophy + Test Trophy",
-+                            ImVec2(380.0f, 34.0f))) {
-+            if (auto* ks = rex::system::kernel_state()) {
-+              ks->UnlockAchievement(12);
-+              if (!nt.ready) {
-+                ks->achievements().ShowAchievementNotification(12);
-+              }
-+            }
-+          }
-+        }
-+        ImGui::Spacing();
-+        ImGui::Separator();
-+        ImGui::Spacing();
-+
-+        ImGui::TextColored(ImVec4(0.55f, 0.78f, 1.0f, 1.0f),
-+                           "%s", de ? "Level-Warp (Direkt laden)" : "Level Warp (Load directly)");
-+        ImGui::BeginChild("##ps4_level_warp_list", ImVec2(0.0f, 0.0f), true);
-+        struct WarpGroup {
-+          const char* title;
-+          const char* const* levels;
-+          int count;
-+        };
-+        static const char* const kIntro[] = {"intro_10", "intro_15", "intro_17", "intro_20"};
-+        static const char* const kWood[] = {"wood_10", "wood_11", "wood_19", "wood_50"};
-+        static const char* const kSwamp[] = {"swamp_50", "swamp_51", "swamp_60", "swamp_81", "swamp_82", "swamp_83"};
-+        static const char* const kMoor[] = {"moor_00", "moor_19", "moor_30", "moor_60"};
-+        static const char* const kKnaar[] = {"knaar_10", "knaar_20", "knaar_30", "knaar_45", "knaar_60", "knaar_69", "knaar_70"};
-+        static const char* const kFlash[] = {"flash_10", "flash_20", "flash_30"};
-+        static const char* const kMount[] = {"mount_4x", "mount_50", "sea_10", "lept_15"};
-+        static const char* const kFact[] = {"fact_22", "fact_34", "fact_40", "fact_50", "fact_55"};
-+        static const char* const kTower[] = {"tower_10", "tower_20", "tower_30", "tower_40"};
-+        static const char* const kBonus[] = {"sk8_00", "sk8_10", "sk8_20", "ballmap", "commando", "crush", "raz_map", "sentinel", "ship_map", "snipe_00", "ten_map", "toudi_00"};
-+        static const char* const kMenus[] = {"menumap", "menu_00", "menu_10", "menu_20", "menu_30", "endgame", "staff"};
-+        const WarpGroup groups[] = {
-+            {"1. The Fairy Council", kIntro, 4},
-+            {"2. Clearleaf Forest", kWood, 4},
-+            {"3. The Bog of Murk", kSwamp, 6},
-+            {"4. Land of the Livid Dead", kMoor, 4},
-+            {"5. Desert of the Knaaren", kKnaar, 7},
-+            {"6. The Longest Shortcut", kFlash, 3},
-+            {"7. Summit Beyond the Clouds", kMount, 4},
-+            {"8. Hoodlum Headquarters", kFact, 5},
-+            {"9. Tower of the Leptys", kTower, 4},
-+            {"Teensie Highway / Bonus / Minigames", kBonus, 12},
-+            {"Menus / Misc", kMenus, 7},
-+        };
-+        for (const auto& g : groups) {
-+          ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.45f, 1.0f), "%s", g.title);
-+          for (int i = 0; i < g.count; ++i) {
-+            if (i % 4 != 0) ImGui::SameLine();
-+            if (ImGui::Button(g.levels[i], ImVec2(145.0f, 30.0f))) {
-+              REXLOG_INFO("R3HD-PS4 DEBUG_WARP: button clicked level='{}'", g.levels[i]);
-+              rex::r3hd_ps4_lightbar::RequestLevelWarp(g.levels[i]);
-+              rex::r3hd_ps4_trophies::RequestToggleOverlay();
-+            }
-+          }
-+          ImGui::Spacing();
-+        }
-+        ImGui::EndChild();
-+        ImGui::EndTabItem();
-+      }
 +      ImGui::EndTabBar();
 +    }
 +  }
@@ -4452,7 +4329,7 @@ index e886a88..b1480f5 100644
    const AchievementsStyle& style = imgui_drawer()->style().achievements;
  
    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, 40.0f), ImGuiCond_FirstUseEver,
-@@ -58,7 +342,6 @@ void AchievementsOverlayDialog::OnDraw(ImGuiIO& io) {
+@@ -58,7 +220,6 @@ void AchievementsOverlayDialog::OnDraw(ImGuiIO& io) {
      }
      const int total_count = static_cast<int>(achievements.size());
  
@@ -4460,7 +4337,7 @@ index e886a88..b1480f5 100644
      ImGui::PushStyleColor(ImGuiCol_Text, style.header_text);
      ImGui::Text("%d / %d unlocked", unlocked_count, total_count);
      ImGui::PopStyleColor();
-@@ -74,7 +357,6 @@ void AchievementsOverlayDialog::OnDraw(ImGuiIO& io) {
+@@ -74,7 +235,6 @@ void AchievementsOverlayDialog::OnDraw(ImGuiIO& io) {
      ImGui::Separator();
      ImGui::Spacing();
  
@@ -4468,7 +4345,7 @@ index e886a88..b1480f5 100644
      ImGui::BeginChild("##achlist", ImVec2(0.0f, 0.0f), false);
      ImDrawList* draw_list = ImGui::GetWindowDrawList();
  
-@@ -84,8 +366,6 @@ void AchievementsOverlayDialog::OnDraw(ImGuiIO& io) {
+@@ -84,8 +244,6 @@ void AchievementsOverlayDialog::OnDraw(ImGuiIO& io) {
  
        ImGui::PushID(static_cast<int>(a.id));
  
@@ -4477,7 +4354,7 @@ index e886a88..b1480f5 100644
        draw_list->ChannelsSplit(2);
        draw_list->ChannelsSetCurrent(1);
  
-@@ -93,7 +373,6 @@ void AchievementsOverlayDialog::OnDraw(ImGuiIO& io) {
+@@ -93,7 +251,6 @@ void AchievementsOverlayDialog::OnDraw(ImGuiIO& io) {
        const float pad = 4.0f;
        ImGui::Dummy(ImVec2(0.0f, pad * 0.5f));
  
@@ -4485,7 +4362,7 @@ index e886a88..b1480f5 100644
        ImmediateTexture* icon = GetIcon(a);
        if (icon) {
          ImVec4 tint = is_unlocked ? style.unlocked_icon_tint : style.locked_icon_tint;
-@@ -105,7 +384,6 @@ void AchievementsOverlayDialog::OnDraw(ImGuiIO& io) {
+@@ -105,7 +262,6 @@ void AchievementsOverlayDialog::OnDraw(ImGuiIO& io) {
        }
        ImGui::SameLine();
  
@@ -4493,7 +4370,7 @@ index e886a88..b1480f5 100644
        ImGui::BeginGroup();
        const char* marker = is_unlocked ? "[*]" : "[ ]";
        const ImVec4& title_color = is_unlocked ? style.unlocked_title : style.locked_title;
-@@ -123,7 +401,6 @@ void AchievementsOverlayDialog::OnDraw(ImGuiIO& io) {
+@@ -123,7 +279,6 @@ void AchievementsOverlayDialog::OnDraw(ImGuiIO& io) {
        ImGui::Dummy(ImVec2(0.0f, pad * 0.5f));
        const float row_end_y = ImGui::GetCursorScreenPos().y;
  
@@ -4501,7 +4378,7 @@ index e886a88..b1480f5 100644
        if (is_unlocked) {
          draw_list->ChannelsSetCurrent(0);
          const float x0 = ImGui::GetWindowPos().x + 2.0f;
-@@ -141,6 +418,7 @@ void AchievementsOverlayDialog::OnDraw(ImGuiIO& io) {
+@@ -141,6 +296,7 @@ void AchievementsOverlayDialog::OnDraw(ImGuiIO& io) {
    ImGui::End();
  
    ImGui::PopStyleVar(2);
