@@ -56,943 +56,319 @@ index 39b2bc8..12677c3 100644
      set_property(TARGET ${target_name} APPEND PROPERTY LINK_DEPENDS ${_whole})
      # Still linked normally, for the build order and their own dependencies (glslang, FFmpeg, ...).
      target_link_libraries(${target_name} PRIVATE ${_libs})
+diff --git a/include/rex/audio/xma/context.h b/include/rex/audio/xma/context.h
+index 665602b..82387f9 100644
+--- a/include/rex/audio/xma/context.h
++++ b/include/rex/audio/xma/context.h
+@@ -18,6 +18,7 @@
+ 
+ #include <rex/kernel.h>
+ #include <rex/memory.h>
++#include <rex/r3hd_xma_splice.h>
+ #include <rex/thread.h>
+ 
+ // XMA audio format:
+@@ -262,6 +263,13 @@ class XmaContext {
+   uint8_t* GetCurrentInputBuffer(XMA_CONTEXT_DATA* data);
+   void AdvanceInputPacket(XMA_CONTEXT_DATA* data, uint32_t next_packet_index);
+ 
++  static const uint32_t kDecoderStartPadding = 192;
++  static_assert(kDecoderStartPadding < kSamplesPerFrame,
++                "kDecoderStartPadding must be less than kSamplesPerFrame");
++
++  bool BeginStreamEnd(const XMA_CONTEXT_DATA* data);
++  bool ContinueStreamEnd(XMA_CONTEXT_DATA* data);
++
+   void Decode(XMA_CONTEXT_DATA* data);
+   uint32_t Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* data);
+   void UpdateLoopStatus(XMA_CONTEXT_DATA* data);
+@@ -305,6 +313,18 @@ class XmaContext {
+   std::array<uint8_t, 1 + 4096> xma_frame_;
+   // Conversion buffer for up to 2-channel frame
+   std::array<uint8_t, kBytesPerFrameChannel * 2> raw_frame_;
++  std::array<uint8_t, kBytesPerFrameChannel * 2> decoded_frame_{};
++  std::array<uint8_t, kBytesPerFrameChannel * 2> carry_frame_{};
++  bool carry_valid_ = false;
++  uint8_t pending_output_limit_ = 0;
++  uint8_t pending_start_skip_ = 0;
++  enum class StreamEnd : uint8_t { kNone, kTail, kWrite };
++  StreamEnd stream_end_ = StreamEnd::kNone;
++  uint32_t stream_end_buffer_ = 0;
++  uint32_t stream_end_read_offset_ = 0;
++  bool stream_start_ = true;
++  r3hd_splice::Splice splice_{};
++  uint64_t splice_position_ = 0;
+ 
+   // Output buffer tracking
+   int32_t remaining_subframe_blocks_in_output_buffer_ = 0;
 diff --git a/include/rex/input/ps4/ps4_input_driver.h b/include/rex/input/ps4/ps4_input_driver.h
-index b647c40..6d5b9f3 100644
+index b647c40..b9fa644 100644
 --- a/include/rex/input/ps4/ps4_input_driver.h
 +++ b/include/rex/input/ps4/ps4_input_driver.h
-@@ -50,6 +50,8 @@ class PS4InputDriver final : public InputDriver {
+@@ -50,6 +50,9 @@ class PS4InputDriver final : public InputDriver {
      bool is_active = true;
      uint16_t vibration_left = 0, vibration_right = 0;
      bool vibration_sent = false;
 +    bool led_custom = false;
 +    uint8_t led_r = 0, led_g = 0, led_b = 0;
++    uint32_t led_last_ms = 0;
      bool combo_held = false;
      // Keystrokes (XInputGetKeystroke)
      uint64_t key_buttons = 0;
-diff --git a/include/rex/input/ps4/r3hd_ps4_lightbar.h b/include/rex/input/ps4/r3hd_ps4_lightbar.h
-new file mode 100644
-index 0000000..61d3877
---- /dev/null
-+++ b/include/rex/input/ps4/r3hd_ps4_lightbar.h
-@@ -0,0 +1,188 @@
-+#pragma once
-+
-+#include <atomic>
-+#include <cctype>
-+#include <chrono>
-+#include <cstdint>
-+#include <cstring>
-+
-+namespace rex::r3hd_ps4_lightbar {
-+
-+// Rayman 3 HD (Xbox 360) guest memory addresses for active Laser-Detergent can:
-+//   0x82836F60: current world (1..9)
-+//   0x82C06221: current level name (menumap / staff / endgame = front end)
-+//   0x82875F2C: pause menu active (0 = running, 1 = paused)
-+//   0x40CA9A2C: GlobalActorModel Perso -> Brain (+0xC) -> Mind (+0) ->
-+//               AIModel (+0) & DsgMem (+0xC) -> DsgVar 0 (Int):
-+//                 0 = Vortex (Green can)
-+//                 1 = Throttle Copter (Yellow can)
-+//                 2 = LockJaw (Blue can)
-+//                 3 = Shock Rocket (Orange can)
-+//                 4 = Heavy Metal Fist (Red can)
-+//                 5 = None
-+inline constexpr uint32_t kWorldAddr = 0x82836F60u;
-+inline constexpr uint32_t kLevelNameAddr = 0x82C06221u;
-+inline constexpr uint32_t kPauseAddr = 0x82875F2Cu;
-+inline constexpr uint32_t kGlobalPersoAddr = 0x40CA9A2Cu;
-+inline constexpr uint32_t kDsgVarInt = 5u;
-+inline constexpr int kPowerNone = 5;
-+
-+// Static.hsx XMA2 clips used by Rayman 3 HD for can pickup, <2s expiry alert, and expiry:
-+inline constexpr uint32_t kAlertSize = 0x2000u;
-+inline constexpr uint64_t kAlertFnv = 0x89E14B998AE79070ull;      // RSb_TimerOffAlert01 (< 2s left)
-+inline constexpr uint32_t kPickupSize = 0x9800u;
-+inline constexpr uint64_t kPickupFnv = 0xA0EC8EFBB8920117ull;     // OI_WheelFistCan (pickup/refresh)
-+inline constexpr uint32_t kPowerDownSize = 0x1000u;
-+inline constexpr uint64_t kPowerDownFnv = 0xBE40B703286E972Full;  // MJ_Rm_02PoweDown01 (expired)
-+
-+struct Rgb {
-+  uint8_t r, g, b;
-+};
-+
-+// Exact DualShock 4 Lightbar colors indexed by Rayman 3 power code (0..4):
-+inline constexpr Rgb kPowerColor[5] = {
-+    {0, 215, 75},    // 0: Wirbelsturm-Faust (Vortex - Smaragd-/Limettengrün)
-+    {255, 235, 15},  // 1: Helikopterfaust (Throttle Copter - Sonnengelb)
-+    {20, 95, 255},   // 2: Kieferklemme (LockJaw - Elektrisches Blau)
-+    {255, 95, 0},    // 3: Schockrakete (Shock Rocket - Feuriges Orange-Rot)
-+    {235, 25, 25},   // 4: Schwermetall-Faust (Heavy Metal Fist - Metallisches Rubinrot)
-+};
-+
-+// Packed state shared between VdSwap, XmaContext, and PS4InputDriver:
-+//   bits 0..3: active power code (0..4) or 5 (none)
-+//   bit 4:     paused (freeze blink while pause menu is open)
-+//   bit 5:     warning_blink (last ~2 seconds before power-up expires)
-+struct SharedState {
-+  std::atomic<int> power_code{kPowerNone};
-+  std::atomic<bool> paused{false};
-+  std::atomic<bool> warning_blink{false};
-+};
-+
-+inline SharedState& State() {
-+  static SharedState s;
-+  return s;
-+}
-+
-+inline uint32_t LoadBE32(const uint8_t* base, uint32_t addr) {
-+  uint32_t v = 0;
-+  std::memcpy(&v, base + addr, 4);
-+  return (v >> 24) | ((v >> 8) & 0xFF00u) | ((v << 8) & 0xFF0000u) | (v << 24);
-+}
-+
-+inline uint64_t Fnv1a64(const uint8_t* p, size_t n) {
-+  uint64_t h = 0xCBF29CE484222325ull;
-+  for (size_t i = 0; i < n; ++i) {
-+    h = (h ^ p[i]) * 0x100000001B3ull;
-+  }
-+  return h;
-+}
-+
-+template <typename Readable>
-+inline void OnVdSwap(const uint8_t* membase, Readable&& readable) {
-+  if (!membase) return;
-+
-+  char level[16] = {};
-+  std::memcpy(level, membase + kLevelNameAddr, 15);
-+  for (int i = 0; i < 15 && level[i]; ++i) {
-+    level[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(level[i])));
-+  }
-+  const uint32_t world = LoadBE32(membase, kWorldAddr);
-+  const uint32_t pause_word = LoadBE32(membase, kPauseAddr);
-+  const bool front_end = !level[0] || !std::strcmp(level, "menumap") ||
-+                         !std::strcmp(level, "staff") || !std::strcmp(level, "endgame");
-+  const bool in_level = !front_end && world >= 1 && world <= 9;
-+
-+  auto& st = State();
-+  st.paused.store(pause_word != 0, std::memory_order_relaxed);
-+
-+  if (!in_level) {
-+    st.power_code.store(kPowerNone, std::memory_order_relaxed);
-+    st.warning_blink.store(false, std::memory_order_relaxed);
-+    return;
-+  }
-+  if (pause_word != 0) {
-+    // Keep current power-up state intact while paused (no blink while paused).
-+    return;
-+  }
-+
-+  auto read_word = [&](uint32_t addr, uint32_t& out) -> bool {
-+    if (!readable(addr, 4u)) return false;
-+    out = LoadBE32(membase, addr);
-+    return true;
-+  };
-+
-+  uint32_t brain, mind, model, dsgmem, model_vars, dsgmem_vars, info, length, count, offset, type,
-+      buffer, code;
-+  if (!read_word(kGlobalPersoAddr + 0xCu, brain) || !read_word(brain, mind) ||
-+      !read_word(mind, model) || !read_word(mind + 0xCu, dsgmem) ||
-+      !read_word(model + 8u, model_vars) || !read_word(dsgmem, dsgmem_vars) ||
-+      dsgmem_vars != model + 8u || !read_word(model_vars + 4u, info) ||
-+      !read_word(model_vars + 8u, length) || !read_word(model_vars + 0xCu, count) ||
-+      (count >> 24) < 3u || !read_word(info, offset) || !read_word(info + 4u, type) ||
-+      type != kDsgVarInt || offset + 4u > length || !read_word(dsgmem + 8u, buffer) ||
-+      !read_word(buffer + offset, code) || code > static_cast<uint32_t>(kPowerNone)) {
-+    return;
-+  }
-+
-+  const int new_code = static_cast<int>(code);
-+  const int prev_code = st.power_code.exchange(new_code, std::memory_order_relaxed);
-+  if (new_code != prev_code) {
-+    // Switched power-up, picked up a new one, or expired: reset warning blink.
-+    st.warning_blink.store(false, std::memory_order_relaxed);
-+  }
-+}
-+
-+inline void OnXmaBuffer(uint32_t context_id, uint32_t phys_addr, const uint8_t* buf,
-+                        uint32_t size, uint32_t read_bits) {
-+  if (!buf || !phys_addr || context_id >= 320u) return;
-+
-+  struct Watch {
-+    uint32_t phys = 0;
-+    uint32_t bits = 0;
-+  };
-+  static Watch watches[320] = {};
-+  Watch& w = watches[context_id];
-+  const bool fresh = (phys_addr != w.phys) || (read_bits < w.bits);
-+  w.phys = phys_addr;
-+  w.bits = read_bits;
-+  if (!fresh) return;
-+  if (size != kAlertSize && size != kPickupSize && size != kPowerDownSize) return;
-+
-+  const uint64_t h = Fnv1a64(buf, size);
-+  auto& st = State();
-+  if (size == kAlertSize && h == kAlertFnv) {
-+    if (st.power_code.load(std::memory_order_relaxed) < kPowerNone) {
-+      st.warning_blink.store(true, std::memory_order_relaxed);
-+    }
-+  } else if ((size == kPickupSize && h == kPickupFnv) ||
-+             (size == kPowerDownSize && h == kPowerDownFnv)) {
-+    st.warning_blink.store(false, std::memory_order_relaxed);
-+  }
-+}
-+
-+// Compute desired lightbar color. Returns true if a custom color should be set,
-+// or false if the controller should be reset to its normal PS4 default LED.
-+inline bool DesiredColor(Rgb& out) {
-+  const auto& st = State();
-+  const int code = st.power_code.load(std::memory_order_relaxed);
-+  if (code < 0 || code >= kPowerNone) {
-+    return false;
-+  }
-+  const Rgb base = kPowerColor[code];
-+  if (st.warning_blink.load(std::memory_order_relaxed) &&
-+      !st.paused.load(std::memory_order_relaxed)) {
-+    // Crisp blink (140 ms bright / 140 ms very dim) during the final ~2 seconds.
-+    // Note: PS4 libScePad rejects (0, 0, 0), so the dim phase uses (1, 1, 1).
-+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-+                            std::chrono::steady_clock::now().time_since_epoch())
-+                            .count();
-+    if (((now_ms / 140) & 1) != 0) {
-+      out = {1, 1, 1};
-+      return true;
-+    }
-+  }
-+  out = base;
-+  return true;
-+}
-+
-+}  // namespace rex::r3hd_ps4_lightbar
-diff --git a/include/rex/input/ps4/r3hd_ps4_trophies.h b/include/rex/input/ps4/r3hd_ps4_trophies.h
-new file mode 100644
-index 0000000..e39f656
---- /dev/null
-+++ b/include/rex/input/ps4/r3hd_ps4_trophies.h
-@@ -0,0 +1,243 @@
-+#pragma once
-+
-+#include <atomic>
-+#include <cstdint>
-+#include <cstdio>
-+#include <functional>
-+#include <mutex>
-+
-+#if defined(__PS4__)
-+#include <orbis/Sysmodule.h>
-+#include <orbis/UserService.h>
-+#include <orbis/libkernel.h>
-+extern "C" void ps4_boot_trace(const char*) __attribute__((weak));
-+#endif
-+
-+namespace rex::r3hd_ps4_trophies {
-+
-+enum class Grade : uint8_t {
-+  kBronze = 0,
-+  kSilver = 1,
-+  kGold = 2,
-+};
-+
-+struct TrophyMeta {
-+  uint32_t x360_id;
-+  int32_t ps4_trophy_id;  // 0..11 for sceNpTrophyUnlockTrophy
-+  const char* name;
-+  const char* description;
-+  Grade grade;
-+};
-+
-+// Complete Rayman 3 HD (5841123F) PlayStation Trophy list.
-+// Xbox 360 IDs verified 1-to-1 against ArcadeInfo.xml & ACH_01..ACH_12.png:
-+//   1 = ACH_01, 2 = ACH_02, 3 = ACH_03, 4 = ACH_04, 5 = ACH_05, 6 = ACH_06,
-+//   8 = ACH_07, 9 = ACH_08, 10 = ACH_09, 11 = ACH_10, 12 = ACH_11, 15 = ACH_12.
-+inline constexpr TrophyMeta kTrophies[12] = {
-+    {1, 0, "Where is my Andy?", "Complete all the chapters.", Grade::kBronze},
-+    {2, 1, "Perfection needs no arms", "Complete every chapter with a perfect score.", Grade::kGold},
-+    {3, 2, "Hero of the Teensies", "Save every Teensie in the game.", Grade::kBronze},
-+    {4, 3, "Pest control", "Find and get the bonus score of every Matuvu.", Grade::kSilver},
-+    {5, 4, "Flower power", "Find and get the bonus score of every Tribelle.", Grade::kSilver},
-+    {6, 5, "Green's so in", "Get all the Green Jewels.", Grade::kSilver},
-+    {8, 6, "Coin-op gamer", "Unlock and play all the arcade games.", Grade::kBronze},
-+    {9, 7, "Hands on the prize", "Retrieve Rayman's hands from Globox.", Grade::kBronze},
-+    {10, 8, "Taste All the Superpowers", "Collect every superpower.", Grade::kBronze},
-+    {11, 9, "Patience pays off", "Watch the real ending.", Grade::kBronze},
-+    {12, 10, "Junior Journalist", "Take your first picture in the game.", Grade::kBronze},
-+    {15, 11, "Disco Trip Master", "Complete any disco trip without retrying.", Grade::kSilver},
-+};
-+
-+inline constexpr size_t kTrophyCount = sizeof(kTrophies) / sizeof(kTrophies[0]);
-+
-+inline const TrophyMeta* FindById(uint32_t id) {
-+  for (const auto& t : kTrophies) {
-+    if (t.x360_id == id) return &t;
-+  }
-+  return nullptr;
-+}
-+
-+inline Grade GradeForId(uint32_t id) {
-+  if (const auto* t = FindById(id)) return t->grade;
-+  return Grade::kBronze;
-+}
-+
-+inline const char* GradeName(Grade g, bool german = false) {
-+  switch (g) {
-+    case Grade::kGold:
-+      return "Gold";
-+    case Grade::kSilver:
-+      return german ? "Silber" : "Silver";
-+    case Grade::kBronze:
-+    default:
-+      return "Bronze";
-+  }
-+}
-+
-+// Language helper synced from PS4 system language in R3hdApp.
-+inline std::atomic<bool>& GermanFlag() {
-+  static std::atomic<bool> flag{false};
-+  return flag;
-+}
-+
-+inline void SetGerman(bool is_german) { GermanFlag().store(is_german, std::memory_order_relaxed); }
-+inline bool IsGerman() { return GermanFlag().load(std::memory_order_relaxed); }
-+
-+// Callback bridge so XamShowAchievementsUI and L3+R3 on DualShock 4 can open/toggle
-+// the native PS4 Trophy Collection overlay on the UI thread.
-+inline std::mutex& CallbackMutex() {
-+  static std::mutex m;
-+  return m;
-+}
-+
-+inline std::function<void()>& ToggleOverlayCallback() {
-+  static std::function<void()> cb;
-+  return cb;
-+}
-+
-+inline void SetToggleOverlayCallback(std::function<void()> cb) {
-+  std::lock_guard<std::mutex> lock(CallbackMutex());
-+  ToggleOverlayCallback() = std::move(cb);
-+}
-+
-+inline void RequestToggleOverlay() {
-+  std::function<void()> cb;
-+  {
-+    std::lock_guard<std::mutex> lock(CallbackMutex());
-+    cb = ToggleOverlayCallback();
-+  }
-+  if (cb) cb();
-+}
-+
-+#if defined(__PS4__)
-+// Official Sony libSceNpTrophy.sprx runtime bridge.
-+// When valid sce_sys/npbind.dat, sce_sys/nptitle.dat, and sce_sys/trophy/trophy00.trp
-+// are present in the PKG, unlocks go directly through the PS4 OS trophy subsystem.
-+// Otherwise, the exact Orbis error code is returned and callers fall back cleanly
-+// to the in-game PS4 Trophy toast & L3+R3 Trophy Collection overlay.
-+struct NativeNpTrophy {
-+  using FnCreateContext = int32_t (*)(int32_t* context, int32_t user_id, uint32_t service_label,
-+                                      uint64_t options);
-+  using FnCreateHandle = int32_t (*)(int32_t* handle);
-+  using FnRegisterContext = int32_t (*)(int32_t context, int32_t handle, uint64_t options);
-+  using FnUnlockTrophy = int32_t (*)(int32_t context, int32_t handle, int32_t trophy_id,
-+                                     int32_t* platinum_id);
-+
-+  std::mutex mutex;
-+  bool attempted = false;
-+  bool ready = false;
-+  int32_t last_rc = 0;
-+  const char* last_step = "init";
-+  int32_t context = -1;
-+  int32_t handle = -1;
-+  FnCreateContext create_context = nullptr;
-+  FnCreateHandle create_handle = nullptr;
-+  FnRegisterContext register_context = nullptr;
-+  FnUnlockTrophy unlock_trophy = nullptr;
-+
-+  bool EnsureInitialized() {
-+    std::lock_guard<std::mutex> lock(mutex);
-+    if (attempted) return ready;
-+    attempted = true;
-+
-+    // On retail/GoldHEN firmware, dynamically loading libSceNpTrophy.sprx via
-+    // sceKernelLoadStartModule kills the process without a signal under this
-+    // homebrew PAID unless explicitly opted in via /data/R3HD/try_nptrophy.
-+    FILE* flag = std::fopen("/data/R3HD/try_nptrophy", "rb");
-+    if (!flag) {
-+      last_step = "disabled_fallback";
-+      last_rc = 0;
-+      return false;
-+    }
-+    std::fclose(flag);
-+
-+    auto trace = [](const char* s, int32_t rc = 0) {
-+      if (!ps4_boot_trace) return;
-+      char buf[128];
-+      std::snprintf(buf, sizeof(buf), "nptrophy: %s (rc=0x%08X)", s, static_cast<uint32_t>(rc));
-+      ps4_boot_trace(buf);
-+    };
-+
-+    last_step = "load_sprx";
-+    char path[128] = {};
-+    const char* word = sceKernelGetFsSandboxRandomWord();
-+    std::snprintf(path, sizeof(path), "/%s/common/lib/libSceNpTrophy.sprx", word ? word : "system");
-+    trace("load_sprx begin");
-+    const int mod = sceKernelLoadStartModule(path, 0, nullptr, 0, nullptr, nullptr);
-+    trace("load_sprx end", mod);
-+    if (mod < 0) {
-+      last_rc = mod;
-+      return false;
-+    }
-+
-+    last_step = "dlsym";
-+    if (sceKernelDlsym(mod, "sceNpTrophyCreateContext",
-+                       reinterpret_cast<void**>(&create_context)) != 0 ||
-+        sceKernelDlsym(mod, "sceNpTrophyCreateHandle",
-+                       reinterpret_cast<void**>(&create_handle)) != 0 ||
-+        sceKernelDlsym(mod, "sceNpTrophyRegisterContext",
-+                       reinterpret_cast<void**>(&register_context)) != 0 ||
-+        sceKernelDlsym(mod, "sceNpTrophyUnlockTrophy",
-+                       reinterpret_cast<void**>(&unlock_trophy)) != 0) {
-+      last_rc = -1;
-+      trace("dlsym failed", last_rc);
-+      return false;
-+    }
-+
-+    last_step = "get_user";
-+    OrbisUserServiceLoginUserIdList users{};
-+    int32_t user_id = -1;
-+    if (sceUserServiceGetLoginUserIdList(&users) == 0) {
-+      for (int i = 0; i < ORBIS_USER_SERVICE_MAX_LOGIN_USERS; ++i) {
-+        if (users.userId[i] != -1) {
-+          user_id = users.userId[i];
-+          break;
-+        }
-+      }
-+    }
-+    if (user_id < 0) {
-+      last_rc = -2;
-+      trace("get_user failed", last_rc);
-+      return false;
-+    }
-+
-+    last_step = "create_context";
-+    trace("create_context begin");
-+    last_rc = create_context(&context, user_id, 0, 0);
-+    trace("create_context end", last_rc);
-+    if (last_rc < 0) return false;
-+
-+    last_step = "create_handle";
-+    trace("create_handle begin");
-+    last_rc = create_handle(&handle);
-+    trace("create_handle end", last_rc);
-+    if (last_rc < 0) return false;
-+
-+    last_step = "register_context";
-+    trace("register_context begin");
-+    last_rc = register_context(context, handle, 0);
-+    trace("register_context end", last_rc);
-+    if (last_rc < 0) return false;
-+
-+    last_step = "ok";
-+    ready = true;
-+    return true;
-+  }
-+
-+  int32_t Unlock(int32_t ps4_trophy_id, int32_t* plat_id_out = nullptr) {
-+    if (!EnsureInitialized()) return last_rc;
-+    std::lock_guard<std::mutex> lock(mutex);
-+    int32_t plat_id = -1;
-+    const int32_t rc = unlock_trophy(context, handle, ps4_trophy_id, &plat_id);
-+    if (plat_id_out) *plat_id_out = plat_id;
-+    return rc;
-+  }
-+};
-+
-+inline NativeNpTrophy& Native() {
-+  static NativeNpTrophy n;
-+  return n;
-+}
-+#endif
-+
-+}  // namespace rex::r3hd_ps4_trophies
-diff --git a/include/rex/m4_seh.h b/include/rex/m4_seh.h
-new file mode 100644
-index 0000000..91a7531
---- /dev/null
-+++ b/include/rex/m4_seh.h
-@@ -0,0 +1,173 @@
-+// Milestone 4 runtime v1 (derived from the retained M3 prototype): table-driven guest exception dispatch for statically
-+// recompiled functions. One host function per guest function, PPCContext as
-+// the only register state, native host SEH as the transport. Nothing here is
-+// game code: tables in the tests are synthetic.
-+//
-+// Model (mirrors what the Xbox 360 kernel does with .pdata + scope tables):
-+//   pass 1  host __except filter -> M4SehFilter walks the scope table for the
-+//           guest pc marker, calls guest filter funclets (r3 = exception
-+//           pointers, r4/r12 = establisher frame).
-+//   pass 2  host __finally -> M4SehUnwind calls guest __finally funclets of
-+//           every scope being left (also runs for longjmp unwinds).
-+//   resume  host __except block restores the owner's non-volatile registers
-+//           and re-enters the try at the inline __except body *label*; the body is never a callable function.
-+#pragma once
-+#if defined(_WIN32) && !defined(R3HD_M4_PORTABLE)
-+#include <windows.h>
-+#include <cstdint>
-+#include <cstring>
-+#include <rex/ppc/context.h>
-+#include <rex/logging.h>
-+
-+// MSVC scope-table record. target == 0: __finally (filter holds the funclet).
-+struct M4Scope { uint32_t begin, end, filter, target; };
-+using M4Resolve = PPCFunc* (*)(uint32_t guest_address, uint8_t* base);
-+
-+struct M4GuestRecord { uint32_t code, flags, record_chain, address, nparams, info[15]; };
-+constexpr DWORD kM4GuestRaise = 0xE0473458;  // host transport code for guest-raised records
-+
-+struct M4NonVolatile {
-+  uint8_t regs[PPCContext::kNonVolatileSaveSize];
-+  PPCRegister r1, r2, r13;
-+};
-+
-+struct M4Frame {
-+  const M4Scope* scopes; uint32_t count;
-+  uint32_t establisher;        // r1 on entry (what MSVC funclets receive in r12)
-+  volatile uint32_t pc;        // guest pc marker, updated at labels/scope edges
-+  volatile bool in_call;       // true while a callee of a guarded range runs
-+  volatile bool normal;        // set immediately before every ordinary return
-+  uint32_t resume; uint32_t resume_index;
-+  bool unwind; uint32_t return_value;
-+  M4NonVolatile snap;          // owner state at the last guarded call
-+};
-+
-+inline void M4St32(uint8_t* base, uint32_t a, uint32_t v) { v = __builtin_bswap32(v); std::memcpy(base + a, &v, 4); }
-+inline uint32_t M4Ld32(uint8_t* base, uint32_t a) { uint32_t v; std::memcpy(&v, base + a, 4); return __builtin_bswap32(v); }
-+
-+inline void M4Init(M4Frame& f, const M4Scope* scopes, uint32_t count, PPCContext& ctx) {
-+  f.scopes = scopes; f.count = count; f.establisher = ctx.r1.u32;
-+  f.unwind = false; f.return_value = 0; f.pc = 0; f.in_call = false; f.normal = false; f.resume = 0; f.resume_index = count;
-+}
-+inline void M4BeforeCall(M4Frame& f, PPCContext& ctx) {
-+  ctx.SaveNonVolatiles(f.snap.regs); f.snap.r1 = ctx.r1; f.snap.r2 = ctx.r2; f.snap.r13 = ctx.r13;
-+  f.in_call = true;
-+}
-+inline void M4RestoreOwner(M4Frame& f, PPCContext& ctx) {
-+  if (!f.in_call) return;  // fault was in the owner itself: ctx is already the owner's
-+  ctx.RestoreNonVolatiles(f.snap.regs); ctx.r1 = f.snap.r1; ctx.r2 = f.snap.r2; ctx.r13 = f.snap.r13;
-+  f.in_call = false;
-+}
-+
-+// Guest RtlRaiseException equivalent: a continuable host exception carrying the record.
-+inline void M4Raise(M4GuestRecord& record) {
-+  ULONG_PTR arg = reinterpret_cast<ULONG_PTR>(&record);
-+  RaiseException(kM4GuestRaise, 0, 1, &arg);
-+}
-+
-+// Explicit unwind is distinct from a guest exception: no filters are evaluated.
-+struct M4UnwindRequest { uint32_t frame, pc, value; };
-+constexpr DWORD kM4Unwind = 0xE0473459;
-+inline void M4RequestUnwind(M4UnwindRequest& req) {
-+  ULONG_PTR arg = reinterpret_cast<ULONG_PTR>(&req);
-+  RaiseException(kM4Unwind, EXCEPTION_NONCONTINUABLE, 1, &arg);
-+}
-+
-+inline bool M4ToGuestRecord(EXCEPTION_POINTERS* ep, M4GuestRecord& out) {
-+  auto* r = ep->ExceptionRecord;
-+  if (r->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)) return false;
-+  if (r->ExceptionCode == kM4GuestRaise) { out = *reinterpret_cast<M4GuestRecord*>(r->ExceptionInformation[0]); return true; }
-+  // Native faults are handled below with guest arena provenance. Host faults
-+  // and host C++ exceptions must continue to the host failure boundary.
-+  return false;  // host-only exception: not a guest construct
-+}
-+
-+// Writes EXCEPTION_POINTERS + record below the faulting guest frame, as the kernel does.
-+inline uint32_t M4PushRecord(PPCContext& ctx, uint8_t* base, const M4GuestRecord& rec) {
-+  uint32_t sp = (ctx.r1.u32 - 0x400) & ~0xFu;
-+  uint32_t rec_addr = sp + 0x80;
-+  M4St32(base, rec_addr + 0, rec.code); M4St32(base, rec_addr + 4, rec.flags);
-+  M4St32(base, rec_addr + 8, rec.record_chain); M4St32(base, rec_addr + 12, rec.address);
-+  M4St32(base, rec_addr + 16, rec.nparams);
-+  for (uint32_t i = 0; i < 15; ++i) M4St32(base, rec_addr + 20 + i * 4, rec.info[i]);
-+  M4St32(base, sp + 0x70, rec_addr); M4St32(base, sp + 0x74, 0);
-+  ctx.r1.u32 = sp;
-+  return sp + 0x70;
-+}
-+
-+inline int M4SehFilter(EXCEPTION_POINTERS* ep, M4Frame& f, PPCContext& ctx, uint8_t* base, M4Resolve resolve) {
-+  M4GuestRecord rec;
-+  if (ep->ExceptionRecord->ExceptionCode == kM4Unwind) {
-+    auto& req = *reinterpret_cast<M4UnwindRequest*>(ep->ExceptionRecord->ExceptionInformation[0]);
-+    if (req.frame != f.establisher) return EXCEPTION_CONTINUE_SEARCH;
-+    f.resume = req.pc; f.resume_index = f.count; f.unwind = true; f.return_value = req.value;
-+    return EXCEPTION_EXECUTE_HANDLER;
-+  }
-+  if (!M4ToGuestRecord(ep, rec)) {
-+    auto* r = ep->ExceptionRecord;
-+    if ((r->ExceptionCode != EXCEPTION_ACCESS_VIOLATION && r->ExceptionCode != EXCEPTION_IN_PAGE_ERROR)
-+        || r->NumberParameters < 2 || r->ExceptionInformation[1] < uintptr_t(base)
-+        || r->ExceptionInformation[1] - uintptr_t(base) > UINT32_MAX)
-+      return EXCEPTION_CONTINUE_SEARCH;
-+    rec = {}; rec.code = r->ExceptionCode; rec.address = f.pc; rec.nparams = 2;
-+    rec.info[0] = uint32_t(r->ExceptionInformation[0]);
-+    rec.info[1] = uint32_t(r->ExceptionInformation[1] - uintptr_t(base));
-+  }
-+  uint32_t pc = f.pc;
-+  for (uint32_t i = 0; i < f.count; ++i) {  // table order is innermost first
-+    const M4Scope& s = f.scopes[i];
-+    if (!s.target || pc < s.begin || pc >= s.end) continue;
-+    PPCContext saved = ctx; bool was_in_call = f.in_call;
-+    M4RestoreOwner(f, ctx);
-+    // First pass may continue execution in the faulting callee. Scratch must
-+    // sit below its live stack, never overwrite frames below the owner.
-+    ctx.r1 = saved.r1;
-+    ctx.r3.u64 = M4PushRecord(ctx, base, rec);
-+    ctx.r4.u64 = f.establisher; ctx.r12.u64 = f.establisher;
-+    resolve(s.filter, base)(ctx, base);
-+    int32_t disposition = ctx.r3.s32;
-+    REXKRNL_INFO("M4 seh_filter pc={:08X} code={:08X} filter={:08X} disposition={} establisher={:08X}",
-+                 pc, rec.code, s.filter, disposition, f.establisher);
-+    ctx = saved; ctx.fpscr.restoreGuestBits(saved.fpscr.csr); f.in_call = was_in_call;
-+    if (disposition < 0) {
-+      if (rec.flags & EXCEPTION_NONCONTINUABLE) return EXCEPTION_CONTINUE_SEARCH;
-+      return EXCEPTION_CONTINUE_EXECUTION;
-+    }
-+    if (disposition > 0) { f.resume = s.target; f.resume_index = i; return EXCEPTION_EXECUTE_HANDLER; }
-+  }
-+  return EXCEPTION_CONTINUE_SEARCH;
-+}
-+
-+// Second pass. Runs the __finally funclets of scopes nested inside the accepting
-+// scope (or all active ones when the frame is merely being unwound through).
-+inline void M4SehUnwind(M4Frame& f, PPCContext& ctx, uint8_t* base, M4Resolve resolve) {
-+  uint32_t pc = f.pc, limit = f.resume ? f.resume_index : f.count;
-+  for (uint32_t i = 0; i < limit; ++i) {
-+    const M4Scope& s = f.scopes[i];
-+    if (s.target || pc < s.begin || pc >= s.end) continue;
-+    if (f.unwind && f.resume >= s.begin && f.resume < s.end) continue;
-+    PPCContext saved = ctx; bool was_in_call = f.in_call;
-+    M4RestoreOwner(f, ctx);
-+    ctx.r1.u32 = (ctx.r1.u32 - 0x400) & ~0xFu;
-+    ctx.r3.u64 = 1;  // AbnormalTermination
-+    ctx.r4.u64 = f.establisher; ctx.r12.u64 = f.establisher;
-+    resolve(s.filter, base)(ctx, base);
-+    REXKRNL_INFO("M4 seh_finally pc={:08X} funclet={:08X} establisher={:08X} unwind={}",
-+                 pc, s.filter, f.establisher, f.unwind);
-+    ctx = saved; ctx.fpscr.restoreGuestBits(saved.fpscr.csr); f.in_call = was_in_call;
-+  }
-+}
-+
-+// LM-A (D1): the emitter writes these project macros. On Windows they expand to exactly the tokens the M4 emitter
-+// wrote before, so the Windows owners compile to the same constructs (verified by preprocessed-token identity).
-+// They refer to the emitted names m4, m4scopes, m4resolve, ctx and base.
-+#define M4_FRAME(count) M4Frame m4; M4Init(m4, m4scopes, count, ctx);
-+#define M4_TRY_BEGIN __try { __try {
-+#define M4_FAIL(code) __fastfail(code)
-+#define M4_RETURN { m4.normal = true; return; }
-+#define M4_TRY_END } __finally { if (!m4.normal) M4SehUnwind(m4, ctx, base, m4resolve); } \
-+  } __except (M4SehFilter(GetExceptionInformation(), m4, ctx, base, m4resolve)) { \
-+    M4RestoreOwner(m4, ctx); if (m4.unwind) ctx.r3.u64 = m4.return_value; goto m4_retry; }
-+#else  // portable backend (Linux; or Windows with R3HD_M4_PORTABLE for differential tests)
-+#include "m4_seh_portable.h"
-+#endif  // _WIN32 && !R3HD_M4_PORTABLE
-diff --git a/include/rex/m4_seh_portable.h b/include/rex/m4_seh_portable.h
-new file mode 100644
-index 0000000..9104be0
---- /dev/null
-+++ b/include/rex/m4_seh_portable.h
-@@ -0,0 +1,281 @@
-+// LM-A portable guest exception backend (Linux; on Windows only with R3HD_M4_PORTABLE, for differential tests).
-+//
-+// Same data model and the same guest-visible semantics as the Windows M4 backend in m4_seh.h, with a different
-+// host transport (reports/LINUX_LMA_ASSESSMENT_2026-11.md; maintainer decisions D1-D4, 2026-11-07):
-+//   * Every owner links its M4Frame into a thread-local list at M4_FRAME and unlinks it on every exit (normal
-+//     return, fall-through, exception, guest longjmp). No destructor is involved, so host longjmp across generated
-+//     frames stays well defined.
-+//   * Pass 1 (search) runs synchronously inside M4Raise / M4RequestUnwind, innermost owner first, with the exact
-+//     scope rules, filter calling convention and state restoration of M4SehFilter. -1 returns to the raiser
-+//     (continue execution); acceptance marks the owner and throws an M4Transfer token.
-+//   * Pass 2 (cleanup) is the C++ unwind of that token: every owner left runs M4SehUnwind exactly as the Windows
-+//     __finally does, and the accepting owner restores its non-volatiles and re-enters at the inline label.
-+//   * D2: hardware faults are not converted to guest exceptions (initial LM-A boundary; conversion stays OPEN).
-+//   * D3: POSIX forced unwinding (thread cancellation/exit) passes through untouched and runs no guest __finally,
-+//     as Windows thread termination runs none.
-+//   * D4: a transfer that would cross an SDK host->guest call boundary (FunctionDispatcher::Execute) fails fast.
-+//   * Everything unsupported fails fast with a record on stderr and the log: never silently.
-+#pragma once
-+#include <cstdint>
-+#include <cstdio>
-+#include <cstdlib>
-+#include <cstring>
-+#include <unordered_map>
-+#include <rex/ppc/context.h>
-+#include <rex/logging.h>
-+#if defined(__GLIBCXX__) || defined(__GLIBC__)
-+#include <cxxabi.h>
-+#define M4_CATCH_FORCED_UNWIND catch (::abi::__forced_unwind&) { throw; }
-+#else
-+#define M4_CATCH_FORCED_UNWIND
-+#endif
-+
-+struct M4Scope { uint32_t begin, end, filter, target; };
-+using M4Resolve = PPCFunc* (*)(uint32_t guest_address, uint8_t* base);
-+
-+struct M4GuestRecord { uint32_t code, flags, record_chain, address, nparams, info[15]; };
-+struct M4UnwindRequest { uint32_t frame, pc, value; };
-+constexpr uint32_t kM4GuestNoncontinuable = 1;  // EXCEPTION_NONCONTINUABLE in the guest record flags
-+
-+struct M4NonVolatile {
-+  uint8_t regs[PPCContext::kNonVolatileSaveSize];
-+  PPCRegister r1, r2, r13;
-+};
-+
-+struct M4Frame {
-+  const M4Scope* scopes; uint32_t count;
-+  uint32_t establisher;
-+  volatile uint32_t pc;
-+  volatile bool in_call;
-+  volatile bool normal;
-+  uint32_t resume; uint32_t resume_index;
-+  bool unwind; uint32_t return_value;
-+  M4NonVolatile snap;
-+  // Portable transport only.
-+  PPCContext* ctx; uint8_t* base; M4Resolve resolve;
-+  M4Frame* next; bool linked; const char* boundary;  // boundary != nullptr: an SDK host->guest call, not an owner
-+};
-+
-+struct M4Transfer { M4Frame* target; bool unwind; };
-+
-+namespace m4p {
-+inline thread_local M4Frame* top = nullptr;
-+inline thread_local bool in_funclet = false;
-+inline thread_local std::unordered_map<uint32_t, M4Frame*> setjmp_tops;
-+inline bool any_owner = false;  // set once any owner ran in this process (a tree generated with exception handlers)
-+
-+[[noreturn]] inline void Fail(const char* what, uint32_t a, uint32_t b, const char* detail = nullptr) {
-+  std::fprintf(stderr, "M4 portable: FAIL-FAST %s (0x%08X, 0x%08X)%s%s\n", what, a, b, detail ? ": " : "",
-+               detail ? detail : "");
-+  std::fflush(stderr);
-+  REXKRNL_INFO("M4 portable fail_fast what={} a={:08X} b={:08X} detail={}", what, a, b, detail ? detail : "");
-+  std::abort();
-+}
-+
-+// D4: name the boundary (SDK call and the guest function it entered), the exception and the target owner.
-+[[noreturn]] inline void FailBoundary(const char* what, uint32_t code, uint32_t address, uint32_t owner,
-+                                      const M4Frame& boundary) {
-+  char detail[256];
-+  std::snprintf(detail, sizeof detail, "%s across SDK host->guest boundary %s(guest %08X); code %08X, address %08X, "
-+                "target owner establisher %08X", what, boundary.boundary, boundary.establisher, code, address, owner);
-+  Fail("transfer across an SDK host->guest boundary", code, owner, detail);
-+}
-+
-+inline void Link(M4Frame& f) { f.next = top; top = &f; f.linked = true; }
-+inline void Unlink(M4Frame& f) {
-+  if (!f.linked) return;
-+  for (M4Frame** p = &top; *p; p = &(*p)->next) {
-+    if (*p == &f) { *p = f.next; f.linked = false; return; }
-+  }
-+  Fail("unlink of an owner that is not registered", f.establisher, f.pc);
-+}
-+
-+struct FuncletGuard {
-+  explicit FuncletGuard(uint32_t funclet) {
-+    if (in_funclet) Fail("guest exception inside a running filter/finally funclet", funclet, 0);
-+    in_funclet = true;
-+  }
-+  ~FuncletGuard() { in_funclet = false; }
-+};
-+}  // namespace m4p
-+
-+inline void M4St32(uint8_t* base, uint32_t a, uint32_t v) { v = __builtin_bswap32(v); std::memcpy(base + a, &v, 4); }
-+inline uint32_t M4Ld32(uint8_t* base, uint32_t a) { uint32_t v; std::memcpy(&v, base + a, 4); return __builtin_bswap32(v); }
-+
-+inline void M4Init(M4Frame& f, const M4Scope* scopes, uint32_t count, PPCContext& ctx) {
-+  f.scopes = scopes; f.count = count; f.establisher = ctx.r1.u32;
-+  f.unwind = false; f.return_value = 0; f.pc = 0; f.in_call = false; f.normal = false; f.resume = 0; f.resume_index = count;
-+}
-+inline void M4PortableInit(M4Frame& f, const M4Scope* scopes, uint32_t count, PPCContext& ctx, uint8_t* base,
-+                           M4Resolve resolve) {
-+  M4Init(f, scopes, count, ctx);
-+  f.ctx = &ctx; f.base = base; f.resolve = resolve; f.boundary = nullptr; f.linked = false;
-+  m4p::any_owner = true;
-+  m4p::Link(f);
-+}
-+inline void M4Unlink(M4Frame& f) { m4p::Unlink(f); }
-+inline bool M4Accepts(const M4Transfer& t, const M4Frame& f) { return t.target == &f; }
-+
-+inline void M4BeforeCall(M4Frame& f, PPCContext& ctx) {
-+  ctx.SaveNonVolatiles(f.snap.regs); f.snap.r1 = ctx.r1; f.snap.r2 = ctx.r2; f.snap.r13 = ctx.r13;
-+  f.in_call = true;
-+}
-+inline void M4RestoreOwner(M4Frame& f, PPCContext& ctx) {
-+  if (!f.in_call) return;
-+  ctx.RestoreNonVolatiles(f.snap.regs); ctx.r1 = f.snap.r1; ctx.r2 = f.snap.r2; ctx.r13 = f.snap.r13;
-+  f.in_call = false;
-+}
-+
-+inline uint32_t M4PushRecord(PPCContext& ctx, uint8_t* base, const M4GuestRecord& rec) {
-+  uint32_t sp = (ctx.r1.u32 - 0x400) & ~0xFu;
-+  uint32_t rec_addr = sp + 0x80;
-+  M4St32(base, rec_addr + 0, rec.code); M4St32(base, rec_addr + 4, rec.flags);
-+  M4St32(base, rec_addr + 8, rec.record_chain); M4St32(base, rec_addr + 12, rec.address);
-+  M4St32(base, rec_addr + 16, rec.nparams);
-+  for (uint32_t i = 0; i < 15; ++i) M4St32(base, rec_addr + 20 + i * 4, rec.info[i]);
-+  M4St32(base, sp + 0x70, rec_addr); M4St32(base, sp + 0x74, 0);
-+  ctx.r1.u32 = sp;
-+  return sp + 0x70;
-+}
-+
-+// Pass 1 for one owner: M4SehFilter's guest-raise branch, verbatim apart from the transport.
-+// Returns -1 (continue execution), 0 (continue search) or 1 (accepted: f.resume/f.resume_index set).
-+inline int M4PortableFilterOwner(const M4GuestRecord& rec, M4Frame& f) {
-+  PPCContext& ctx = *f.ctx; uint8_t* base = f.base;
-+  uint32_t pc = f.pc;
-+  for (uint32_t i = 0; i < f.count; ++i) {
-+    const M4Scope& s = f.scopes[i];
-+    if (!s.target || pc < s.begin || pc >= s.end) continue;
-+    PPCContext saved = ctx; bool was_in_call = f.in_call;
-+    M4RestoreOwner(f, ctx);
-+    ctx.r1 = saved.r1;
-+    ctx.r3.u64 = M4PushRecord(ctx, base, rec);
-+    ctx.r4.u64 = f.establisher; ctx.r12.u64 = f.establisher;
-+    {
-+      m4p::FuncletGuard guard(s.filter);
-+      f.resolve(s.filter, base)(ctx, base);
-+    }
-+    int32_t disposition = ctx.r3.s32;
-+    REXKRNL_INFO("M4 seh_filter pc={:08X} code={:08X} filter={:08X} disposition={} establisher={:08X}",
-+                 pc, rec.code, s.filter, disposition, f.establisher);
-+    ctx = saved; ctx.fpscr.restoreGuestBits(saved.fpscr.csr); f.in_call = was_in_call;
-+    if (disposition < 0) {
-+      if (rec.flags & kM4GuestNoncontinuable) return 0;
-+      return -1;
-+    }
-+    if (disposition > 0) { f.resume = s.target; f.resume_index = i; return 1; }
-+  }
-+  return 0;
-+}
-+
-+// Guest RtlRaiseException: synchronous search, then continue (return) or transfer (throw).
-+inline void M4Raise(M4GuestRecord& record) {
-+  if (m4p::in_funclet) m4p::Fail("guest RtlRaiseException inside a running funclet", record.code, record.address);
-+  const M4Frame* crossed = nullptr;  // the innermost SDK host->guest boundary below the raise
-+  for (M4Frame* f = m4p::top; f; f = f->next) {
-+    if (f->boundary) { if (!crossed) crossed = f; continue; }
-+    int r = M4PortableFilterOwner(record, *f);
-+    if (r < 0) return;
-+    if (r > 0) {
-+      if (crossed)  // D4
-+        m4p::FailBoundary("guest exception transfer", record.code, record.address, f->establisher, *crossed);
-+      f->unwind = false;
-+      throw M4Transfer{f, false};
-+    }
-+  }
-+  // Diagnostic-tree compatibility only: in a tree generated without exception handlers no owner ever exists, and
-+  // the upstream SDK continues a thread-naming raise after its side effect. In an M4 tree every observed naming raise
-+  // is decided by a real owner filter (Windows would crash on an unhandled one), so this branch never applies there.
-+  if (!m4p::any_owner && record.code == 0x406D1388u) return;
-+  m4p::Fail("unhandled guest exception", record.code, record.address, crossed ? crossed->boundary : nullptr);
-+}
-+
-+// Guest RtlUnwind: no filters; the owner whose establisher matches is the target (M4SehFilter's unwind branch).
-+inline void M4RequestUnwind(M4UnwindRequest& req) {
-+  if (m4p::in_funclet) m4p::Fail("guest RtlUnwind inside a running funclet", req.frame, req.pc);
-+  const M4Frame* crossed = nullptr;
-+  for (M4Frame* f = m4p::top; f; f = f->next) {
-+    if (f->boundary) { if (!crossed) crossed = f; continue; }
-+    if (req.frame != f->establisher) continue;
-+    if (crossed) m4p::FailBoundary("guest RtlUnwind", 0, req.pc, req.frame, *crossed);
-+    f->resume = req.pc; f->resume_index = f->count; f->unwind = true; f->return_value = req.value;
-+    throw M4Transfer{f, true};
-+  }
-+  m4p::Fail("guest RtlUnwind to an establisher with no live owner", req.frame, req.pc,
-+            crossed ? crossed->boundary : nullptr);
-+}
-+
-+// Pass 2 for one owner: M4SehUnwind, verbatim apart from the funclet guard.
-+inline void M4SehUnwind(M4Frame& f, PPCContext& ctx, uint8_t* base, M4Resolve resolve) {
-+  uint32_t pc = f.pc, limit = f.resume ? f.resume_index : f.count;
-+  for (uint32_t i = 0; i < limit; ++i) {
-+    const M4Scope& s = f.scopes[i];
-+    if (s.target || pc < s.begin || pc >= s.end) continue;
-+    if (f.unwind && f.resume >= s.begin && f.resume < s.end) continue;
-+    PPCContext saved = ctx; bool was_in_call = f.in_call;
-+    M4RestoreOwner(f, ctx);
-+    ctx.r1.u32 = (ctx.r1.u32 - 0x400) & ~0xFu;
-+    ctx.r3.u64 = 1;  // AbnormalTermination
-+    ctx.r4.u64 = f.establisher; ctx.r12.u64 = f.establisher;
-+    {
-+      m4p::FuncletGuard guard(s.filter);
-+      resolve(s.filter, base)(ctx, base);
-+    }
-+    REXKRNL_INFO("M4 seh_finally pc={:08X} funclet={:08X} establisher={:08X} unwind={}",
-+                 pc, s.filter, f.establisher, f.unwind);
-+    ctx = saved; ctx.fpscr.restoreGuestBits(saved.fpscr.csr); f.in_call = was_in_call;
-+  }
-+}
-+
-+// D4: an SDK host->guest call (FunctionDispatcher::Execute). Searches see it; transfers may not cross it.
-+struct M4HostBoundary {
-+  M4Frame node{};
-+  M4HostBoundary(const char* what, uint32_t guest_address) {
-+    node.boundary = what; node.establisher = guest_address; m4p::Link(node);
-+  }
-+  ~M4HostBoundary() { m4p::Unlink(node); }
-+  M4HostBoundary(const M4HostBoundary&) = delete;
-+  M4HostBoundary& operator=(const M4HostBoundary&) = delete;
-+};
-+
-+// Guest setjmp/longjmp (pch ppc_setjmp/ppc_longjmp). MSVC longjmp unwinds through the intervening owners and runs
-+// their __finally (M4SehUnwind with normal == false); glibc longjmp runs nothing. Before the host longjmp, run the
-+// same cleanup for every owner registered after the setjmp, innermost first, and unlink them.
-+inline void M4NoteSetjmp(uint32_t guest_buf) {
-+  m4p::setjmp_tops[guest_buf] = m4p::top;
-+}
-+inline void M4LongjmpPrepare(uint32_t guest_buf) {
-+  if (m4p::in_funclet) m4p::Fail("guest longjmp inside a running funclet", guest_buf, 0);
-+  auto it = m4p::setjmp_tops.find(guest_buf);
-+  if (it == m4p::setjmp_tops.end()) return;  // no setjmp for this buffer on this thread: the caller aborts as before
-+  M4Frame* target = it->second;
-+  bool found = target == nullptr;
-+  for (M4Frame* f = m4p::top; f && !found; f = f->next) found = f == target;
-+  if (!found) m4p::Fail("guest longjmp to a setjmp whose owner frame is no longer live", guest_buf, 0);
-+  while (m4p::top != target) {
-+    M4Frame* f = m4p::top;
-+    if (f->boundary) m4p::FailBoundary("guest longjmp", 0, guest_buf, 0, *f);
-+    if (!f->normal) M4SehUnwind(*f, *f->ctx, f->base, f->resolve);
-+    m4p::Unlink(*f);
-+  }
-+}
-+
-+// The hooks keep using __fastfail for a malformed record; generated owners use M4_FAIL.
-+#ifndef __fastfail
-+#define __fastfail(code) m4p::Fail("__fastfail", uint32_t(code), 0)
-+#endif
-+
-+// LM-A (D1) emission macros, portable expansion. M4_TRY_END closes the owner's try regions: the inner handler is the
-+// Windows __finally (pass 2 cleanup of an owner being left), the outer handlers the Windows __except (accept the
-+// owner's own token and re-enter, otherwise unlink and keep unwinding). The trailing unlink covers fall-through.
-+#define M4_FRAME(count) M4Frame m4; M4PortableInit(m4, m4scopes, count, ctx, base, m4resolve);
-+#define M4_TRY_BEGIN try { try {
-+#define M4_FAIL(code) m4p::Fail("invalid owner resume label", uint32_t(code), m4.pc)
-+#define M4_RETURN { m4.normal = true; M4Unlink(m4); return; }
-+#define M4_TRY_END \
-+  } M4_CATCH_FORCED_UNWIND catch (...) { if (!m4.normal) M4SehUnwind(m4, ctx, base, m4resolve); throw; } \
-+  } catch (const M4Transfer& m4t) { \
-+    if (!M4Accepts(m4t, m4)) { M4Unlink(m4); throw; } \
-+    M4RestoreOwner(m4, ctx); if (m4.unwind) ctx.r3.u64 = m4.return_value; goto m4_retry; \
-+  } catch (...) { M4Unlink(m4); throw; } \
-+  M4Unlink(m4);
 diff --git a/src/audio/xma_context.cpp b/src/audio/xma_context.cpp
-index 061d4d2..6f5414c 100644
+index 061d4d2..637b1d8 100644
 --- a/src/audio/xma_context.cpp
 +++ b/src/audio/xma_context.cpp
-@@ -24,6 +24,9 @@
+@@ -24,6 +24,10 @@
  #include <vector>
  
  #include <rex/audio/xma/context.h>
 +#if defined(__PS4__)
 +#include <rex/input/ps4/r3hd_ps4_lightbar.h>
++#include <rex/input/ps4/r3hd_ps4_padspk.h>
 +#endif
  #include <rex/audio/xma/decoder.h>
  #include <rex/audio/xma/helpers.h>
  #include <rex/dbg.h>
-@@ -959,6 +962,11 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
+@@ -276,8 +280,69 @@ void ReiniciarVolcadoXma(uint32_t contexto) {
+ 
+ }  // namespace
+ 
++static r3hd_splice::Pending r3hd_splices;
++extern "C" void R3HDXmaSplice(uint32_t buffer, uint32_t skip, uint32_t head, uint32_t length) {
++  r3hd_splices.Put({buffer, skip, head, length});
++}
++
++// G6-P218: R3HD_XMA_STREAM_END=legacy restores the old SDK behaviour (A/B switch).
++static bool StreamEndFixed() {
++  static const bool fixed = [] {
++    const char* v = std::getenv("R3HD_XMA_STREAM_END");
++    const bool on = !(v && std::strcmp(v, "legacy") == 0);
++    REXAPU_INFO("G6P218 xma_stream_end={}", on ? "fixed" : "legacy");
++    return on;
++  }();
++  return fixed;
++}
++
+ namespace rex::audio {
+ 
++bool XmaContext::BeginStreamEnd(const XMA_CONTEXT_DATA* data) {
++  if (!StreamEndFixed() || !carry_valid_ || data->IsInputBufferValid(data->current_buffer ^ 1)) {
++    return false;
++  }
++  decoded_frame_.fill(0);
++  if (DecodePacket(av_context_, av_packet_, av_frame_)) {
++    ConvertFrame(reinterpret_cast<const uint8_t**>(&av_frame_->data), bool(data->is_stereo),
++                 decoded_frame_.data());
++  }
++  stream_end_ = StreamEnd::kTail;
++  stream_end_buffer_ = data->GetCurrentInputBufferAddress();
++  stream_end_read_offset_ = data->input_buffer_read_offset;
++  return true;
++}
++
++bool XmaContext::ContinueStreamEnd(XMA_CONTEXT_DATA* data) {
++  if (stream_end_ == StreamEnd::kNone) {
++    return false;
++  }
++  if (stream_end_buffer_ != data->GetCurrentInputBufferAddress() ||
++      stream_end_read_offset_ != data->input_buffer_read_offset) {
++    stream_end_ = StreamEnd::kNone;
++    return false;
++  }
++  if (stream_end_ == StreamEnd::kTail && !data->IsInputBufferValid(data->current_buffer ^ 1)) {
++    const size_t pad_bytes = kDecoderStartPadding * kBytesPerSample << data->is_stereo;
++    const size_t carry_bytes = (kBytesPerFrameChannel << data->is_stereo) - pad_bytes;
++    std::memcpy(raw_frame_.data(), carry_frame_.data(), carry_bytes);
++    std::memcpy(raw_frame_.data() + carry_bytes, decoded_frame_.data(), pad_bytes);
++    current_frame_remaining_subframes_ = 4 << data->is_stereo;
++    loop_frame_output_limit_ = pending_output_limit_;
++    current_frame_remaining_subframes_ -=
++        std::min(pending_start_skip_, current_frame_remaining_subframes_);
++    pending_output_limit_ = 0;
++    pending_start_skip_ = 0;
++    carry_valid_ = false;
++    stream_end_ = StreamEnd::kWrite;
++    return true;
++  }
++  stream_end_ = StreamEnd::kNone;
++  stream_start_ = !carry_valid_;
++  SwapInputBuffer(data);
++  return true;
++}
++
+ using stream::BitStream;
+ 
+ const uint32_t XmaContext::kBitsPerPacketHeader;
+@@ -311,6 +376,58 @@ int XmaContext::Setup(uint32_t id, memory::Memory* memory, uint32_t guest_ptr) {
+     REXAPU_ERROR("XmaContext {}: Codec not found", id);
+     return 1;
+   }
++#if defined(__PS4__)
++  static std::atomic<bool> s_padspk_preloaded{false};
++  bool expected = false;
++  if (s_padspk_preloaded.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
++    rex::r3hd_ps4_padspk::EnsureStarted();
++    rex::r3hd_ps4_padspk::PreloadClips(
++        [&](const rex::r3hd_ps4_padspk::ClipDef& def, const std::vector<uint8_t>& raw,
++            std::vector<float>& out_mono) -> bool {
++          AVCodecContext* ctx = avcodec_alloc_context3(av_codec_);
++          AVPacket* pkt = av_packet_alloc();
++          AVFrame* frm = av_frame_alloc();
++          if (!ctx || !pkt || !frm) {
++            if (frm) av_frame_free(&frm);
++            if (pkt) av_packet_free(&pkt);
++            if (ctx) avcodec_free_context(&ctx);
++            return false;
++          }
++          ctx->channels = def.channels;
++          ctx->sample_rate = static_cast<int>(def.rate);
++          if (avcodec_open2(ctx, av_codec_, nullptr) < 0) {
++            av_frame_free(&frm);
++            av_packet_free(&pkt);
++            avcodec_free_context(&ctx);
++            return false;
++          }
++          const int frames = rex::r3hd_ps4_padspk::SplitXma2(
++              raw.data(), raw.size(), [&](const uint8_t* bytes, size_t nbytes) -> bool {
++                av_packet_unref(pkt);
++                if (av_new_packet(pkt, static_cast<int>(nbytes)) < 0) return false;
++                std::memcpy(pkt->data, bytes, nbytes);
++                if (avcodec_send_packet(ctx, pkt) < 0) return true;
++                while (avcodec_receive_frame(ctx, frm) >= 0) {
++                  const int n = frm->nb_samples;
++                  const float* ch0 = reinterpret_cast<const float*>(frm->data[0]);
++                  const float* ch1 = (def.channels > 1 && frm->data[1])
++                                         ? reinterpret_cast<const float*>(frm->data[1])
++                                         : nullptr;
++                  if (ch0) {
++                    for (int i = 0; i < n; ++i) {
++                      out_mono.push_back(ch1 ? 0.5f * (ch0[i] + ch1[i]) : ch0[i]);
++                    }
++                  }
++                }
++                return true;
++              });
++          av_frame_free(&frm);
++          av_packet_free(&pkt);
++          avcodec_free_context(&ctx);
++          return frames > 0 && !out_mono.empty();
++        });
++  }
++#endif
+ 
+   av_context_ = avcodec_alloc_context3(av_codec_);
+   if (!av_context_) {
+@@ -446,9 +563,14 @@ bool XmaContext::Work() {
+     const auto previous_valid = data.input_buffer_0_valid | (data.input_buffer_1_valid << 1);
+     const uint32_t previous_loop_count = data.loop_count;
+     const uint8_t previous_subframes = current_frame_remaining_subframes_;
++    const StreamEnd previous_stream_end = stream_end_;
+     Decode(&data);
+     const uint32_t written = Consume(&output_rb, &data);
+     output_bytes_written += written;
++    // G6-P218: everything of the stream is in the ring now; the guest may be told so.
++    if (stream_end_ == StreamEnd::kWrite && !current_frame_remaining_subframes_) {
++      ContinueStreamEnd(&data);
++    }
+ 
+     // The last packet can leave several decoded subframes. If this returns with
+     // PCM pending, the consumer may wait for a full block without advancing the
+@@ -465,7 +587,8 @@ bool XmaContext::Work() {
+         previous_buffer == data.current_buffer &&
+         previous_valid == (data.input_buffer_0_valid | (data.input_buffer_1_valid << 1)) &&
+         previous_loop_count == data.loop_count &&
+-        previous_subframes == current_frame_remaining_subframes_) {
++        previous_subframes == current_frame_remaining_subframes_ &&
++        previous_stream_end == stream_end_) {
+       motivo_silencio = 3;
+       break;
+     }
+@@ -542,6 +665,15 @@ void XmaContext::ResetDecoderState() {
+     }
+   }
+   raw_frame_.fill(0);
++  decoded_frame_.fill(0);
++  carry_frame_.fill(0);
++  carry_valid_ = false;
++  pending_output_limit_ = 0;
++  pending_start_skip_ = 0;
++  stream_end_ = StreamEnd::kNone;
++  stream_start_ = true;
++  splice_ = {};
++  splice_position_ = 0;
+   en_silencio_ = false;  // a new sound does not inherit the previous one's silence
+   current_frame_remaining_subframes_ = 0;
+   loop_frame_output_limit_ = 0;
+@@ -689,6 +821,9 @@ void XmaContext::AdvanceInputPacket(XMA_CONTEXT_DATA* data, uint32_t next_packet
+     } else {
+       next_packet_index -= count;
+     }
++    if (buffer == 0 && BeginStreamEnd(data)) {
++      return;
++    }
+     SwapInputBuffer(data);
+   }
+ }
+@@ -813,7 +948,7 @@ uint32_t XmaContext::Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DA
+                                     << data->is_stereo;
+     const uint8_t consumed = total_subframes - current_frame_remaining_subframes_;
+     if (consumed >= loop_frame_output_limit_) {
+-      remaining_subframe_blocks_in_output_buffer_ -= data->output_buffer_padding;
++      remaining_subframe_blocks_in_output_buffer_ -= StreamEndFixed() ? 0 : data->output_buffer_padding;
+       current_frame_remaining_subframes_ = 0;
+       loop_frame_output_limit_ = 0;
+       return 0;
+@@ -845,16 +980,30 @@ uint32_t XmaContext::Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DA
+       ((kBytesPerFrameChannel / kOutputBytesPerBlock) << data->is_stereo) -
+       current_frame_remaining_subframes_;
+ 
+-  const uint32_t written = static_cast<uint32_t>(output_rb->Write(
+-      raw_frame_.data() + (kOutputBytesPerBlock * raw_frame_read_offset),
+-      subframes_to_write * kOutputBytesPerBlock));
++  const uint8_t* write_from = raw_frame_.data() + (kOutputBytesPerBlock * raw_frame_read_offset);
++  std::array<uint8_t, kBytesPerFrameChannel * 2> spliced;
++  if (splice_.buffer && subframes_to_write > 0) {
++    const size_t unit = kBytesPerSample << data->is_stereo;
++    const size_t bytes = size_t(subframes_to_write) * kOutputBytesPerBlock;
++    r3hd_splice::Shift(spliced.data(), bytes, raw_frame_.data(),
++                       size_t(raw_frame_read_offset) * kOutputBytesPerBlock,
++                       kBytesPerFrameChannel << data->is_stereo,
++                       carry_valid_ ? carry_frame_.data() : nullptr,
++                       (kBytesPerFrameChannel << data->is_stereo) - (kDecoderStartPadding * unit),
++                       splice_, splice_position_, unit);
++    splice_position_ += bytes / unit;
++    write_from = spliced.data();
++  }
++  const uint32_t written = static_cast<uint32_t>(
++      output_rb->Write(write_from, subframes_to_write * kOutputBytesPerBlock));
+   // Diagnostic (audio_volcado_xma_s): the blocks as they reach the game's buffer.
+   VolcarXma(id(), 1, GetSampleRate(data->sample_rate), data->is_stereo ? 2 : 1,
+-            raw_frame_.data() + (kOutputBytesPerBlock * raw_frame_read_offset), written);
++            write_from, written);
+ 
+-  const int8_t headroom = (current_frame_remaining_subframes_ - subframes_to_write == 0)
+-                              ? data->output_buffer_padding
+-                              : 0;
++  const int8_t headroom =
++      (!StreamEndFixed() && current_frame_remaining_subframes_ - subframes_to_write == 0)
++          ? data->output_buffer_padding
++          : 0;
+ 
+   remaining_subframe_blocks_in_output_buffer_ -= subframes_to_write + headroom;
+   current_frame_remaining_subframes_ -= subframes_to_write;
+@@ -929,6 +1078,10 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
+     return;
+   }
+ 
++  if (ContinueStreamEnd(data)) {
++    return;
++  }
++
+   if (!data->IsCurrentInputBufferValid()) {
+     SwapInputBuffer(data);
+     if (!data->IsCurrentInputBufferValid()) {
+@@ -959,6 +1112,14 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
  
    const uint32_t current_input_size = GetCurrentInputBufferSize(data);
    const uint32_t current_input_packet_count = current_input_size / kBytesPerPacket;
@@ -1000,10 +376,79 @@ index 061d4d2..6f5414c 100644
 +  rex::r3hd_ps4_lightbar::OnXmaBuffer(id(), data->GetCurrentInputBufferAddress(),
 +                                      current_input_buffer, current_input_size,
 +                                      data->input_buffer_read_offset);
++  rex::r3hd_ps4_padspk::OnXmaBuffer(id(), data->GetCurrentInputBufferAddress(),
++                                    current_input_buffer, current_input_size,
++                                    data->input_buffer_read_offset);
 +#endif
  
    const int16_t packet_index = GetPacketNumber(current_input_size, data->input_buffer_read_offset);
  
+@@ -1070,25 +1231,53 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
+   const bool decoded = DecodePacket(av_context_, av_packet_, av_frame_);
+   if (decoded) {
+     ConvertFrame(reinterpret_cast<const uint8_t**>(&av_frame_->data), bool(data->is_stereo),
+-                 raw_frame_.data());
++                 decoded_frame_.data());
++#if defined(__PS4__)
++    if (rex::r3hd_ps4_padspk::ShouldMuteTV(id())) {
++      decoded_frame_.fill(0);  // DS4 speaker only: silence duplicate on TV output
++    }
++#endif
+     // Diagnostic (audio_volcado_xma_s): the whole frame as it comes out of FFmpeg.
+-    VolcarXma(id(), 0, GetSampleRate(data->sample_rate), data->is_stereo ? 2 : 1, raw_frame_.data(),
+-              size_t(kBytesPerFrameChannel) << data->is_stereo);
++    VolcarXma(id(), 0, GetSampleRate(data->sample_rate), data->is_stereo ? 2 : 1,
++              decoded_frame_.data(), size_t(kBytesPerFrameChannel) << data->is_stereo);
+ 
+-    // NFSMW discards 384 samples at the start of each sound in sub_825E1CD0.
+-    // Deliver the decoder's whole block: shifting it by 192 samples and holding
+-    // its tail until the next frame also dropped a final block of 512. The
+-    // consumer ran out of input and waited forever.
+-    current_frame_remaining_subframes_ = 4 << data->is_stereo;
+-    loop_frame_output_limit_ =
++    // G6-P218: realign decoder output onto the bitstream's sample numbering: the
++    // samples of the frame just decoded run from kDecoderStartPadding into this
++    // block and finish in the head of the next one.
++    const size_t pad_bytes = kDecoderStartPadding * kBytesPerSample << data->is_stereo;
++    const size_t carry_bytes = (kBytesPerFrameChannel << data->is_stereo) - pad_bytes;
++
++    const uint8_t decoded_output_limit =
+         is_loop_end_frame ? static_cast<uint8_t>((data->loop_subframe_end + 1) << data->is_stereo)
+                           : 0;
+     const uint8_t decoded_start_skip =
+         loop_start_skip_pending_ ? static_cast<uint8_t>(data->loop_subframe_skip << data->is_stereo)
+-                                 : 0;
++        : stream_start_ && StreamEndFixed()
++            ? static_cast<uint8_t>(data->output_buffer_padding << data->is_stereo)
++            : 0;
+     loop_start_skip_pending_ = false;
+-    current_frame_remaining_subframes_ -=
+-        std::min(decoded_start_skip, current_frame_remaining_subframes_);
++    if (stream_start_) {
++      splice_position_ = 0;
++      if (!r3hd_splices.Take(data->GetCurrentInputBufferAddress(), &splice_)) splice_ = {};
++    }
++    stream_start_ = false;
++
++    if (carry_valid_) {
++      std::memcpy(raw_frame_.data(), carry_frame_.data(), carry_bytes);
++      std::memcpy(raw_frame_.data() + carry_bytes, decoded_frame_.data(), pad_bytes);
++
++      current_frame_remaining_subframes_ = 4 << data->is_stereo;
++      loop_frame_output_limit_ = pending_output_limit_;
++      current_frame_remaining_subframes_ -=
++          std::min(pending_start_skip_, current_frame_remaining_subframes_);
++    }
++
++    std::memcpy(carry_frame_.data(), decoded_frame_.data() + pad_bytes, carry_bytes);
++    carry_valid_ = true;
++    pending_output_limit_ = decoded_output_limit;
++    pending_start_skip_ = decoded_start_skip;
++  } else {
++    carry_valid_ = false;
+   }
+ 
+   // Compute where to go next.
 diff --git a/src/core/filesystem_posix.cpp b/src/core/filesystem_posix.cpp
 index 40cc4b4..bbfe440 100644
 --- a/src/core/filesystem_posix.cpp
@@ -1219,6 +664,88 @@ index 8ee8e34..d880963 100644
  };
  
  std::unique_ptr<MappedMemory> MappedMemory::Open(const std::filesystem::path& path, Mode mode,
+diff --git a/src/filesystem/devices/host_path_file.cpp b/src/filesystem/devices/host_path_file.cpp
+index f1f4ad5..39e0a46 100644
+--- a/src/filesystem/devices/host_path_file.cpp
++++ b/src/filesystem/devices/host_path_file.cpp
+@@ -26,6 +26,10 @@
+ 
+ #include <rex/cvar.h>
+ #include <rex/logging.h>
++#include <rex/g6p127_crown_blend.h>
++#include <rex/m26_texture_orient.h>
++#include <rex/r3hd_beam_color.h>
++#include <rex/r3hd_lockon_color.h>
+ 
+ /*
+  * Size of the read-ahead window, in KB. 0 turns it off.
+@@ -756,6 +760,26 @@ X_STATUS HostPathFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
+     return X_STATUS_ACCESS_DENIED;
+   }
+ 
++  const auto apply_hdplus = [&](size_t bytes_read) {
++    if (!bytes_read) return;
++    static const bool s_logs_bound = [] {
++      auto log_fn = [](const char* msg) {
++        if (msg) REXLOG_INFO("{}", msg);
++      };
++      m26tex::state().log = log_fn;
++      r3hdbeam::state().log = log_fn;
++      r3hdlockon::state().log = log_fn;
++      g6p127crown::state().log = log_fn;
++      return true;
++    }();
++    (void)s_logs_bound;
++    const auto& path = static_cast<HostPathEntry*>(entry())->host_path();
++    if (m26tex::Enabled()) m26tex::AfterRead(path, byte_offset, buffer.data(), bytes_read);
++    if (r3hdbeam::Enabled()) r3hdbeam::AfterRead(path, byte_offset, buffer.data(), bytes_read);
++    if (r3hdlockon::Enabled()) r3hdlockon::AfterRead(path, byte_offset, buffer.data(), bytes_read);
++    if (g6p127crown::Enabled()) g6p127crown::AfterRead(path, byte_offset, buffer.data(), bytes_read);
++  };
++
+   const size_t pedido = buffer.size();
+   if (ventana_activa_ && pedido && pedido <= ventana_tam_ / kPeticionMaxFraccion) {
+     // The request falls entirely within what is already in RAM.
+@@ -766,6 +790,7 @@ X_STATUS HostPathFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
+       ++ventana_aciertos_;
+       g_aciertos.fetch_add(1, std::memory_order_relaxed);
+       g_bytes_ram.fetch_add(pedido, std::memory_order_relaxed);
++      apply_hdplus(pedido);
+       return X_STATUS_SUCCESS;
+     }
+ 
+@@ -786,6 +811,7 @@ X_STATUS HostPathFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
+     }
+ 
+     if (servida) {
++      if (estado == X_STATUS_SUCCESS && out_bytes_read) apply_hdplus(*out_bytes_read);
+       return estado;
+     }
+     // If it could not, it falls through to the usual path below.
+@@ -808,6 +834,7 @@ X_STATUS HostPathFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
+       *out_bytes_read = n;
+       g_rangos_aciertos.fetch_add(1, std::memory_order_relaxed);
+       g_rangos_bytes_ram.fetch_add(n, std::memory_order_relaxed);
++      apply_hdplus(n);
+       return X_STATUS_SUCCESS;
+     }
+   }
+@@ -818,6 +845,7 @@ X_STATUS HostPathFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
+     size_t leidos = 0;
+     if (LeerConCache(file_handle_.get(), cache_id_, buffer, byte_offset, &leidos)) {
+       *out_bytes_read = leidos;
++      apply_hdplus(leidos);
+       return X_STATUS_SUCCESS;
+     }
+   }
+@@ -835,6 +863,7 @@ X_STATUS HostPathFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
+     g_rangos_bytes_disco.fetch_add(*out_bytes_read, std::memory_order_relaxed);
+     GuardarRango(cache_id_, byte_offset, uint32_t(pedido), buffer.data(), *out_bytes_read);
+   }
++  if (estado == X_STATUS_SUCCESS && out_bytes_read) apply_hdplus(*out_bytes_read);
+   return estado;
+ }
+ 
 diff --git a/src/graphics/command_processor.cpp b/src/graphics/command_processor.cpp
 index a28e6bb..14a6d3d 100644
 --- a/src/graphics/command_processor.cpp
@@ -3781,19 +3308,21 @@ index eae7392..56cda79 100644
      case Usage::kTransferDestination:
        stage_mask = VK_PIPELINE_STAGE_TRANSFER_BIT;
 diff --git a/src/input/ps4/ps4_input_driver.cpp b/src/input/ps4/ps4_input_driver.cpp
-index ae7e3ce..7e17a19 100644
+index ae7e3ce..daba158 100644
 --- a/src/input/ps4/ps4_input_driver.cpp
 +++ b/src/input/ps4/ps4_input_driver.cpp
-@@ -12,6 +12,8 @@
+@@ -12,6 +12,10 @@
   */
  
  #include <rex/input/ps4/ps4_input_driver.h>
 +#include <rex/input/ps4/r3hd_ps4_lightbar.h>
++#include <rex/input/ps4/r3hd_ps4_padspk.h>
++#include <rex/input/ps4/r3hd_ps4_photo.h>
 +#include <rex/input/ps4/r3hd_ps4_trophies.h>
  
  #include <algorithm>
  #include <atomic>
-@@ -158,7 +160,12 @@ PS4InputDriver::PS4InputDriver(rex::ui::Window* window, size_t window_z_order)
+@@ -158,7 +162,12 @@ PS4InputDriver::PS4InputDriver(rex::ui::Window* window, size_t window_z_order)
  PS4InputDriver::~PS4InputDriver() {
    std::lock_guard<std::mutex> lock(mutex_);
    for (Slot& slot : slots_) {
@@ -3807,17 +3336,27 @@ index ae7e3ce..7e17a19 100644
      slot.handle = -1;
    }
  }
-@@ -201,6 +208,9 @@ void PS4InputDriver::RefreshUsers() {
+@@ -173,6 +182,8 @@ X_STATUS PS4InputDriver::Setup() {
+   initialized_ = true;
+   std::lock_guard<std::mutex> lock(mutex_);
+   RefreshUsers();
++  // Pre-open the DualShock 4 speaker port at startup so the very first clip has zero lag.
++  rex::r3hd_ps4_padspk::EnsureStarted();
+   return X_STATUS_SUCCESS;
+ }
+ 
+@@ -201,6 +212,10 @@ void PS4InputDriver::RefreshUsers() {
        if (slot.handle < 0) {
          REXLOG_WARN("PS4 input: scePadOpen for user {:08X} failed: {:08X}",
                      static_cast<uint32_t>(slot.user), static_cast<uint32_t>(slot.handle));
 +      } else {
-+        // Keep the normal PS4 default DualShock 4 lightbar until a power-up is active.
-+        scePadResetLightBar(slot.handle);
++        rex::r3hd_ps4_lightbar::Rgb def = rex::r3hd_ps4_lightbar::kDefaultColor;
++        OrbisPadColor c{def.r, def.g, def.b, 255};
++        scePadSetLightBar(slot.handle, &c);
        }
      }
    }
-@@ -240,8 +250,27 @@ void PS4InputDriver::Poll(Slot& slot) {
+@@ -240,8 +255,68 @@ void PS4InputDriver::Poll(Slot& slot) {
  
    constexpr uint32_t kCombo = ORBIS_PAD_BUTTON_L3 | ORBIS_PAD_BUTTON_R3;
    const bool combo = (d.buttons & kCombo) == kCombo;
@@ -3828,16 +3367,57 @@ index ae7e3ce..7e17a19 100644
 +  }
    slot.combo_held = combo;
 +
-+  // Update DualShock 4 lightbar for Rayman 3 Laser-Detergent power-ups.
++  // Request a 256x128 Plume snapshot for Rayman 3 HD Album photos (P_COO0 etc.)
++  // whenever the player presses Square (shutter) or L2 (photo mode).
++  static bool s_prev_photo_btn = false;
++  const bool photo_btn = (d.buttons & ORBIS_PAD_BUTTON_SQUARE) != 0 || d.analogButtons.l2 > 80;
++  if (photo_btn && !s_prev_photo_btn) {
++    rex::r3hd_ps4_photo::RequestCapture();
++  }
++  s_prev_photo_btn = photo_btn;
++
++  // Native controls for "Controller-Lautsprecher" in Erweiterte Optionen (page 16, item 3),
++  // matching the visual "An - Aus" layout: Left sets An, Right sets Aus (no repeat if unchanged).
++  // Supports both D-Pad and Left Analog Stick. Cross is left to the game's own "Speichern" button.
++  static uint32_t s_prev_spk_btns = 0;
++  constexpr uint32_t kSpkToggleMask = ORBIS_PAD_BUTTON_LEFT | ORBIS_PAD_BUTTON_RIGHT;
++  const uint32_t stick_left = (d.leftStick.x < 64) ? ORBIS_PAD_BUTTON_LEFT : 0u;
++  const uint32_t stick_right = (d.leftStick.x > 192) ? ORBIS_PAD_BUTTON_RIGHT : 0u;
++  const uint32_t cur_spk_btns = (d.buttons & kSpkToggleMask) | stick_left | stick_right;
++  const uint32_t edge = cur_spk_btns & ~s_prev_spk_btns;
++  if (rex::r3hd_ps4_padspk::OnSpeakerMenuItem().load(std::memory_order_relaxed) && edge != 0) {
++    if (edge & ORBIS_PAD_BUTTON_LEFT) {
++      rex::r3hd_ps4_padspk::RequestMenuAction(2);  // force ON ("An" is on the left)
++    } else if (edge & ORBIS_PAD_BUTTON_RIGHT) {
++      rex::r3hd_ps4_padspk::RequestMenuAction(3);  // force OFF ("Aus" is on the right)
++    }
++  }
++  s_prev_spk_btns = cur_spk_btns;
++
++  // Update DualShock 4 lightbar using upstream r3hd_dualsense.h 1:1 policy (power > world > idle).
++  const int player_index = static_cast<int>(&slot - slots_.data());
 +  rex::r3hd_ps4_lightbar::Rgb rgb{};
-+  if (rex::r3hd_ps4_lightbar::DesiredColor(rgb)) {
-+    if (!slot.led_custom || slot.led_r != rgb.r || slot.led_g != rgb.g || slot.led_b != rgb.b) {
++  if (rex::r3hd_ps4_lightbar::DesiredColor(rgb, player_index)) {
++    const uint32_t now_ms = rex::chrono::Clock::QueryHostTickCount() /
++                            std::max<uint64_t>(1, rex::chrono::Clock::QueryHostTickFrequency() / 1000);
++    const bool changed = !slot.led_custom || slot.led_r != rgb.r || slot.led_g != rgb.g || slot.led_b != rgb.b;
++    const bool refresh = (now_ms - slot.led_last_ms) >= 500u;
++    if (changed || refresh) {
 +      OrbisPadColor c{rgb.r, rgb.g, rgb.b, 255};
-+      scePadSetLightBar(slot.handle, &c);
-+      slot.led_custom = true;
-+      slot.led_r = rgb.r;
-+      slot.led_g = rgb.g;
-+      slot.led_b = rgb.b;
++      const int32_t lrc = scePadSetLightBar(slot.handle, &c);
++      if (lrc == 0) {
++        slot.led_custom = true;
++        slot.led_r = rgb.r;
++        slot.led_g = rgb.g;
++        slot.led_b = rgb.b;
++        slot.led_last_ms = now_ms;
++      } else {
++        static bool s_logged_led_err = false;
++        if (!s_logged_led_err) {
++          s_logged_led_err = true;
++          REXLOG_WARN("PS4 input: scePadSetLightBar failed: {:08X}", static_cast<uint32_t>(lrc));
++        }
++      }
 +    }
 +  } else if (slot.led_custom) {
 +    scePadResetLightBar(slot.handle);
@@ -3888,6 +3468,163 @@ index 2b222da..4e44341 100644
            kernel_state_->UnlockAchievement(id);
          }
        } else {
+diff --git a/src/kernel/xam/xam_content.cpp b/src/kernel/xam/xam_content.cpp
+index 78734b4..a8c2eab 100644
+--- a/src/kernel/xam/xam_content.cpp
++++ b/src/kernel/xam/xam_content.cpp
+@@ -20,6 +20,15 @@
+ #include <rex/system/xam/content_device.h>
+ #include <rex/system/xenumerator.h>
+ #include <rex/system/xtypes.h>
++#if defined(__PS4__)
++#include <array>
++#include <cstdio>
++#include <filesystem>
++#include <vector>
++#include <rex/input/ps4/r3hd_ps4_photo.h>
++#include <rex/input/ps4/r3hd_ps4_savedata.h>
++#include <rex/input/ps4/r3hd_ps4_savedata.h>
++#endif
+ 
+ REXCVAR_DEFINE_UINT32(license_mask, 0, "Kernel", "Set license mask for activated content");
+ 
+@@ -211,9 +220,51 @@ u32 xeXamContentCreate(u32 user_index, mapped_string root_name, mapped_void cont
+       result = content_manager->CreateContent(root_name, xuid, content_data);
+       if (XSUCCEEDED(result)) {
+         content_manager->WriteContentHeaderFile(xuid, content_data);
++#if defined(__PS4__)
++        rex::r3hd_ps4_savedata::MarkDirty();
++#endif
+       }
+     } else if (disposition == kDispositionState::Open) {
+       result = content_manager->OpenContent(root_name, xuid, content_data, content_license);
++#if defined(__PS4__)
++      // Guard against crashing on old corrupted all-zero 131,080-byte photo saves (P_*).
++      // Use a small stack buffer (never 128 KB on the guest thread stack) and ALWAYS skip
++      // all-zero photos on Open regardless of whether a new snapshot was captured in RAM.
++      if (XSUCCEEDED(result) && content_data.file_name().find("P_") != std::string::npos) {
++        const std::filesystem::path pdir =
++            std::filesystem::path("/data/R3HD/profiles/B13EBABEBABEBABE/5841123F/00000001") /
++            content_data.file_name() / content_data.file_name();
++        if (std::FILE* pf = std::fopen(pdir.string().c_str(), "rb")) {
++          std::fseek(pf, 0, SEEK_END);
++          const long fsz = std::ftell(pf);
++          bool all_zero = false;
++          if (fsz == static_cast<long>(rex::r3hd_ps4_photo::kPhotoFileBytes)) {
++            std::fseek(pf, 8, SEEK_SET);
++            std::array<uint8_t, 4096> chunk{};
++            size_t total = 0;
++            all_zero = true;
++            while (total < rex::r3hd_ps4_photo::kPhotoPayloadBytes) {
++              const size_t want = std::min(chunk.size(),
++                                           rex::r3hd_ps4_photo::kPhotoPayloadBytes - total);
++              const size_t rd = std::fread(chunk.data(), 1, want, pf);
++              if (rd != want) { all_zero = false; break; }
++              for (size_t i = 0; i < rd; ++i) {
++                if (chunk[i] != 0) { all_zero = false; break; }
++              }
++              if (!all_zero) break;
++              total += rd;
++            }
++          }
++          std::fclose(pf);
++          if (all_zero) {
++            content_manager->CloseContent(root_name);
++            result = X_ERROR_FILE_NOT_FOUND;
++            REXKRNL_WARN("[PS4-Photo] Skipped corrupted all-zero photo '{}' to prevent crash",
++                         content_data.file_name());
++          }
++        }
++      }
++#endif
+     }
+ 
+     if (license_mask_ptr && XSUCCEEDED(result)) {
+@@ -295,6 +346,60 @@ u32 XamContentClose_entry(mapped_string root_name, mapped_void overlapped_ptr) {
+     REXKRNL_WARN("[guardado] XamContentClose raiz «{}»: no estaba abierta (resultado {:08X})",
+                  root_name.value(), uint32_t(result));
+   }
++#if defined(__PS4__)
++  // Fill any all-zero 131,080-byte Album photo (P_*) with the latest Plume 256x128 snapshot.
++  // Never allocate 128 KB on the guest thread stack, and never spawn detached SaveData threads
++  // during save enumeration / close (which races and crashes PS4 when Laden scans all slots).
++  if (result == X_ERROR_SUCCESS && rex::r3hd_ps4_photo::HasSnapshot()) {
++    const std::filesystem::path save_root("/data/R3HD/profiles/B13EBABEBABEBABE/5841123F/00000001");
++    std::error_code ec;
++    if (std::filesystem::exists(save_root, ec)) {
++      for (const auto& entry : std::filesystem::recursive_directory_iterator(save_root, ec)) {
++        if (ec || !entry.is_regular_file(ec)) continue;
++        const std::string fname = entry.path().filename().string();
++        if (fname.find("P_") == std::string::npos) continue;
++        std::FILE* f = std::fopen(entry.path().string().c_str(), "r+b");
++        if (!f) continue;
++        std::fseek(f, 0, SEEK_END);
++        const long fsz = std::ftell(f);
++        bool all_zero = false;
++        if (fsz == static_cast<long>(rex::r3hd_ps4_photo::kPhotoFileBytes)) {
++          std::fseek(f, 8, SEEK_SET);
++          std::array<uint8_t, 4096> chunk{};
++          size_t total = 0;
++          all_zero = true;
++          while (total < rex::r3hd_ps4_photo::kPhotoPayloadBytes) {
++            const size_t want = std::min(chunk.size(),
++                                         rex::r3hd_ps4_photo::kPhotoPayloadBytes - total);
++            const size_t rd = std::fread(chunk.data(), 1, want, f);
++            if (rd != want) { all_zero = false; break; }
++            for (size_t i = 0; i < rd; ++i) {
++              if (chunk[i] != 0) { all_zero = false; break; }
++            }
++            if (!all_zero) break;
++            total += rd;
++          }
++        }
++        if (all_zero) {
++          std::vector<uint8_t> payload(rex::r3hd_ps4_photo::kPhotoPayloadBytes);
++          if (rex::r3hd_ps4_photo::CopySnapshot(payload.data(), payload.size())) {
++            std::fseek(f, 8, SEEK_SET);
++            std::fwrite(payload.data(), 1, payload.size(), f);
++            REXKRNL_INFO("[PS4-Photo] Filled '{}' with 256x128 Plume snapshot", fname);
++            rex::r3hd_ps4_savedata::MarkDirty();
++          }
++        }
++        std::fclose(f);
++      }
++    }
++  }
++  // Persist to the active user's official PS4 libSceSaveData container ONLY when dirty
++  // (never during Laden/Album read scans). Runs synchronously with brief RDWR|CREATE2 mount + immediate umount.
++  if (result == X_ERROR_SUCCESS &&
++      rex::r3hd_ps4_savedata::SaveDirtyFlag().exchange(false, std::memory_order_acq_rel)) {
++    rex::r3hd_ps4_savedata::SyncToNativePS4();
++  }
++#endif
+ 
+   if (overlapped_ptr) {
+     REX_KERNEL_STATE()->CompleteOverlappedImmediate(overlapped_ptr.guest_address(), result);
+@@ -401,6 +506,11 @@ u32 XamContentDelete_entry(u32 user_index, mapped_void content_data_ptr,
+   XCONTENT_AGGREGATE_DATA content_data = *content_data_ptr.as<XCONTENT_DATA*>();
+ 
+   auto result = REX_KERNEL_STATE()->content_manager()->DeleteContent(xuid, content_data);
++#if defined(__PS4__)
++  if (XSUCCEEDED(result)) {
++    rex::r3hd_ps4_savedata::SyncToNativePS4();
++  }
++#endif
+ 
+   if (overlapped_ptr) {
+     REX_KERNEL_STATE()->CompleteOverlappedImmediate(overlapped_ptr.guest_address(), result);
+@@ -417,6 +527,11 @@ u32 XamContentDeleteInternal_entry(mapped_void content_data_ptr, mapped_void ove
+   XCONTENT_AGGREGATE_DATA content_data = *content_data_ptr.as<XCONTENT_AGGREGATE_DATA*>();
+ 
+   auto result = REX_KERNEL_STATE()->content_manager()->DeleteContent(xuid, content_data);
++#if defined(__PS4__)
++  if (XSUCCEEDED(result)) {
++    rex::r3hd_ps4_savedata::SyncToNativePS4();
++  }
++#endif
+ 
+   if (overlapped_ptr) {
+     REX_KERNEL_STATE()->CompleteOverlappedImmediate(overlapped_ptr.guest_address(), result);
 diff --git a/src/kernel/xam/xam_info.cpp b/src/kernel/xam/xam_info.cpp
 index 1782374..1745004 100644
 --- a/src/kernel/xam/xam_info.cpp
@@ -3934,7 +3671,7 @@ index 1782374..1745004 100644
    REX_KERNEL_STATE()->TerminateTitle();
  }
 diff --git a/src/kernel/xam/xam_ui.cpp b/src/kernel/xam/xam_ui.cpp
-index 5a572ce..4d1405a 100644
+index 5a572ce..7d8e7a3 100644
 --- a/src/kernel/xam/xam_ui.cpp
 +++ b/src/kernel/xam/xam_ui.cpp
 @@ -21,6 +21,9 @@ REXCVAR_DEFINE_BOOL(headless, false, "Kernel",
@@ -3976,15 +3713,20 @@ index 5a572ce..4d1405a 100644
    return result;
  }
  
-@@ -567,6 +585,27 @@ uint32_t XamShowMessageBoxUIEx_entry() {
+@@ -567,6 +585,32 @@ uint32_t XamShowMessageBoxUIEx_entry() {
  REX_EXPORT(__imp__XamIsUIActive, rex::kernel::xam::XamIsUIActive_entry)
  REX_EXPORT(__imp__XamShowMessageBoxUI, rex::kernel::xam::XamShowMessageBoxUI_entry)
  REX_EXPORT(__imp__XamShowKeyboardUI, rex::kernel::xam::XamShowKeyboardUI_entry)
 +#if defined(__PS4__)
 +static rex::u32 XamShowAchievementsUI_ps4(rex::u32 user_index) {
 +  (void)user_index;
-+  REXKRNL_INFO("[PS4-Trophy] Opening PS4 Trophy Collection overlay");
-+  rex::r3hd_ps4_trophies::RequestToggleOverlay();
++  auto& native = rex::r3hd_ps4_trophies::Native();
++  const int32_t rc = native.ShowTrophyList();
++  REXKRNL_INFO("[PS4-Trophy] sceNpTrophyShowTrophyList rc=0x{:08X}", static_cast<uint32_t>(rc));
++  if (rc < 0) {
++    REXKRNL_WARN("[PS4-Trophy] Falling back to in-game PS4 Trophy Collection overlay");
++    rex::r3hd_ps4_trophies::RequestToggleOverlay();
++  }
 +  return 0;  // X_ERROR_SUCCESS
 +}
 +
@@ -4004,7 +3746,7 @@ index 5a572ce..4d1405a 100644
  REX_EXPORT(__imp__XamShowDeviceSelectorUI, rex::kernel::xam::XamShowDeviceSelectorUI_entry)
  REX_EXPORT(__imp__XamShowDirtyDiscErrorUI, rex::kernel::xam::XamShowDirtyDiscErrorUI_entry)
  REX_EXPORT(__imp__XamShowPartyUI, rex::kernel::xam::XamShowPartyUI_entry)
-@@ -582,9 +621,15 @@ REX_EXPORT_STUB(__imp__XamIsUIThread);
+@@ -582,9 +626,15 @@ REX_EXPORT_STUB(__imp__XamIsUIThread);
  REX_EXPORT_STUB(__imp__XamNavigate);
  REX_EXPORT_STUB(__imp__XamNavigateBack);
  REX_EXPORT_STUB(__imp__XamOverrideHudOpenType);
@@ -4053,7 +3795,7 @@ index 25db0d6..7f42bf8 100644
    // for this method to do what it needs. We just zero them out and send a
    // token value. It'd be nice to figure out what this is really doing so
 diff --git a/src/system/kernel_state.cpp b/src/system/kernel_state.cpp
-index 697399c..ddb9237 100644
+index 697399c..781d31f 100644
 --- a/src/system/kernel_state.cpp
 +++ b/src/system/kernel_state.cpp
 @@ -33,6 +33,9 @@
@@ -4066,7 +3808,35 @@ index 697399c..ddb9237 100644
  #include <rex/system/user_module.h>
  #include <rex/system/xevent.h>
  #include <rex/system/xmodule.h>
-@@ -300,6 +303,34 @@ void KernelState::LoadAchievementsData() {
+@@ -265,7 +268,26 @@ AchievementListenerHandle KernelState::RegisterAchievementUnlockCallback(
+ }
+ 
+ void KernelState::UnlockAchievement(uint32_t id) {
+-  (void)achievement_manager_.UnlockAchievement(id, AchievementNotification::kShow);
++  AchievementNotification notif = AchievementNotification::kShow;
++#if defined(__PS4__)
++  if (const auto* meta = rex::r3hd_ps4_trophies::FindById(id)) {
++    auto& native = rex::r3hd_ps4_trophies::Native();
++    if (native.EnsureInitialized()) {
++      int32_t plat_id = -1;
++      const int32_t rc = native.Unlock(meta->ps4_trophy_id, &plat_id);
++      REXSYS_INFO("[PS4-Trophy] sceNpTrophyUnlockTrophy x360_id={} -> ps4_id={} ('{}') rc=0x{:08X} plat={}",
++                  id, meta->ps4_trophy_id, meta->name, static_cast<uint32_t>(rc), plat_id);
++      // 0 = newly unlocked, 0x8055160C = already unlocked; let official PS4 OS toast handle it.
++      if (rc == 0 || static_cast<uint32_t>(rc) == 0x8055160Cu) {
++        notif = AchievementNotification::kSuppress;
++      }
++    } else {
++      REXSYS_WARN("[PS4-Trophy] libSceNpTrophy not ready (step={} rc=0x{:08X}) for x360_id={}",
++                  native.last_step, static_cast<uint32_t>(native.last_rc), id);
++    }
++  }
++#endif
++  (void)achievement_manager_.UnlockAchievement(id, notif);
+ }
+ 
+ bool KernelState::IsAchievementUnlocked(uint32_t id) const {
+@@ -300,6 +322,34 @@ void KernelState::LoadAchievementsData() {
      }
    }
  
@@ -4101,6 +3871,18 @@ index 697399c..ddb9237 100644
    SetLoadedAchievements(std::move(achievements));
    if (auto metadata_path = emulator_->FindMetadataPath("achievements.toml")) {
      achievement_manager_.LoadMetadataFile(*metadata_path);
+@@ -312,6 +362,11 @@ void KernelState::LoadAchievementsData() {
+                                            fmt::format("{:08X}.toml", title_id()));
+     achievement_manager_.LoadUnlockState();
+   }
++#if defined(__PS4__)
++  // Do NOT call libSceNpTrophy during early boot so the game always boots cleanly.
++  // Initialization runs lazily on first trophy unlock or via Debug / Test -> Test Trophy button.
++  REXSYS_INFO("[PS4-Trophy] libSceNpTrophy deferred (will init on unlock or Debug/Test)");
++#endif
+ }
+ 
+ uint32_t KernelState::process_type() const {
 diff --git a/src/system/xam/content_manager.cpp b/src/system/xam/content_manager.cpp
 index 78826a6..46f7f2b 100644
 --- a/src/system/xam/content_manager.cpp
@@ -4346,7 +4128,7 @@ index 53b8c0b..039372b 100644
  
  }  // namespace rex::ui
 diff --git a/src/ui/overlay/achievements_overlay.cpp b/src/ui/overlay/achievements_overlay.cpp
-index e886a88..264b806 100644
+index e886a88..b1480f5 100644
 --- a/src/ui/overlay/achievements_overlay.cpp
 +++ b/src/ui/overlay/achievements_overlay.cpp
 @@ -1,12 +1,6 @@
@@ -4363,12 +4145,15 @@ index e886a88..264b806 100644
   */
  #include <rex/ui/overlay/achievements_overlay.h>
  
-@@ -14,9 +8,60 @@
+@@ -14,9 +8,63 @@
  
  #include <rex/runtime.h>
  #include <rex/ui/immediate_drawer.h>
 +#if defined(__PS4__)
++#include <rex/input/ps4/r3hd_ps4_lightbar.h>
++#include <rex/input/ps4/r3hd_ps4_padspk.h>
 +#include <rex/input/ps4/r3hd_ps4_trophies.h>
++#include <rex/system/kernel_state.h>
 +#endif
  
  namespace rex::ui {
@@ -4424,7 +4209,7 @@ index e886a88..264b806 100644
  AchievementsOverlayDialog::AchievementsOverlayDialog(ImGuiDrawer* imgui_drawer,
                                                       ImmediateDrawer* immediate_drawer,
                                                       rex::Runtime* runtime,
-@@ -33,6 +78,114 @@ ImmediateTexture* AchievementsOverlayDialog::GetIcon(
+@@ -33,6 +81,242 @@ ImmediateTexture* AchievementsOverlayDialog::GetIcon(
  }
  
  void AchievementsOverlayDialog::OnDraw(ImGuiIO& io) {
@@ -4490,7 +4275,9 @@ index e886a88..264b806 100644
 +                                 : "Press L3 + R3 to close  •  Saved automatically");
 +    ImGui::Separator();
 +
-+    ImGui::BeginChild("##ps4_trophy_list", ImVec2(0.0f, 0.0f), false);
++    if (ImGui::BeginTabBar("##ps4_overlay_tabs")) {
++      if (ImGui::BeginTabItem(de ? "Trophäen" : "Trophies")) {
++        ImGui::BeginChild("##ps4_trophy_list", ImVec2(0.0f, 0.0f), false);
 +    ImDrawList* dl = ImGui::GetWindowDrawList();
 +    for (const auto& t : rex::r3hd_ps4_trophies::kTrophies) {
 +      const bool unlocked = achievements_->IsUnlocked(t.x360_id);
@@ -4531,6 +4318,132 @@ index e886a88..264b806 100644
 +      ImGui::PopID();
 +    }
 +    ImGui::EndChild();
++    ImGui::EndTabItem();
++      }
++      if (ImGui::BeginTabItem(de ? "Debug / Test" : "Debug / Test")) {
++        auto& st = rex::r3hd_ps4_lightbar::State();
++        const uint32_t world = st.current_world.load(std::memory_order_relaxed);
++        const int game_power = st.power_code.load(std::memory_order_relaxed);
++        int ov = st.override_code.load(std::memory_order_relaxed);
++        bool ov_blink = st.override_blink.load(std::memory_order_relaxed);
++
++        ImGui::Spacing();
++        ImGui::TextColored(ImVec4(0.55f, 0.78f, 1.0f, 1.0f),
++                           "%s", de ? "Spiel-Status" : "Game Status");
++        ImGui::Text("%s: %u   |   Level: %s   |   Power-Up: %d",
++                    de ? "Welt" : "World", world,
++                    st.current_level[0] ? st.current_level : "-", game_power);
++        ImGui::Spacing();
++        ImGui::Separator();
++        ImGui::Spacing();
++
++        ImGui::TextColored(ImVec4(0.55f, 0.78f, 1.0f, 1.0f),
++                           "%s", de ? "DualShock 4 Lightbar-Test" : "DualShock 4 Lightbar Test");
++        struct LedBtn { const char* label; int code; };
++        const LedBtn btns[] = {
++            {de ? "Auto (Spiel)" : "Auto (Game)", -1},
++            {"Rayman Default (Lila)", 5},
++            {"Vortex (Grün)", 0},
++            {"Heavy Metal Fist (Rot)", 4},
++            {"LockJaw (Blau)", 2},
++            {"Shock Rocket (Orange)", 3},
++            {"Throttle Copter (Gelb)", 1},
++        };
++        for (int i = 0; i < 7; ++i) {
++          if (i == 2 || i == 4 || i == 6) ImGui::SameLine();
++          const bool active = (ov == btns[i].code);
++          if (active) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.48f, 0.90f, 1.0f));
++          if (ImGui::Button(btns[i].label, ImVec2(240.0f, 36.0f))) {
++            ov = btns[i].code;
++            st.override_code.store(ov, std::memory_order_relaxed);
++          }
++          if (active) ImGui::PopStyleColor();
++        }
++        ImGui::Spacing();
++        if (ImGui::Checkbox(de ? "Warn-Blinken testen (mit gewählter Farbe)"
++                               : "Test warning blink (with selected color)",
++                            &ov_blink)) {
++          st.override_blink.store(ov_blink, std::memory_order_relaxed);
++        }
++        rex::r3hd_ps4_lightbar::Rgb cur{};
++        rex::r3hd_ps4_lightbar::DesiredColor(cur);
++        ImGui::Spacing();
++        ImGui::Text("Aktuelle LED: rgb(%u, %u, %u)", cur.r, cur.g, cur.b);
++        ImGui::Spacing();
++        ImGui::Separator();
++        ImGui::Spacing();
++
++        {
++          auto& nt = rex::r3hd_ps4_trophies::Native();
++          ImGui::TextColored(ImVec4(0.55f, 0.78f, 1.0f, 1.0f),
++                             "%s", de ? "PS4 Trophäen (libSceNpTrophy)" : "PS4 Trophies (libSceNpTrophy)");
++          ImGui::Text("Status: %s  |  step=%s  |  rc=0x%08X",
++                      nt.ready ? "READY" : "NOT READY", nt.last_step,
++                      static_cast<uint32_t>(nt.last_rc));
++          if (ImGui::Button(de ? "libSceNpTrophy init + Test-Trophäe"
++                               : "Init libSceNpTrophy + Test Trophy",
++                            ImVec2(380.0f, 34.0f))) {
++            if (auto* ks = rex::system::kernel_state()) {
++              ks->UnlockAchievement(12);
++              if (!nt.ready) {
++                ks->achievements().ShowAchievementNotification(12);
++              }
++            }
++          }
++        }
++        ImGui::Spacing();
++        ImGui::Separator();
++        ImGui::Spacing();
++
++        ImGui::TextColored(ImVec4(0.55f, 0.78f, 1.0f, 1.0f),
++                           "%s", de ? "Level-Warp (Direkt laden)" : "Level Warp (Load directly)");
++        ImGui::BeginChild("##ps4_level_warp_list", ImVec2(0.0f, 0.0f), true);
++        struct WarpGroup {
++          const char* title;
++          const char* const* levels;
++          int count;
++        };
++        static const char* const kIntro[] = {"intro_10", "intro_15", "intro_17", "intro_20"};
++        static const char* const kWood[] = {"wood_10", "wood_11", "wood_19", "wood_50"};
++        static const char* const kSwamp[] = {"swamp_50", "swamp_51", "swamp_60", "swamp_81", "swamp_82", "swamp_83"};
++        static const char* const kMoor[] = {"moor_00", "moor_19", "moor_30", "moor_60"};
++        static const char* const kKnaar[] = {"knaar_10", "knaar_20", "knaar_30", "knaar_45", "knaar_60", "knaar_69", "knaar_70"};
++        static const char* const kFlash[] = {"flash_10", "flash_20", "flash_30"};
++        static const char* const kMount[] = {"mount_4x", "mount_50", "sea_10", "lept_15"};
++        static const char* const kFact[] = {"fact_22", "fact_34", "fact_40", "fact_50", "fact_55"};
++        static const char* const kTower[] = {"tower_10", "tower_20", "tower_30", "tower_40"};
++        static const char* const kBonus[] = {"sk8_00", "sk8_10", "sk8_20", "ballmap", "commando", "crush", "raz_map", "sentinel", "ship_map", "snipe_00", "ten_map", "toudi_00"};
++        static const char* const kMenus[] = {"menumap", "menu_00", "menu_10", "menu_20", "menu_30", "endgame", "staff"};
++        const WarpGroup groups[] = {
++            {"1. The Fairy Council", kIntro, 4},
++            {"2. Clearleaf Forest", kWood, 4},
++            {"3. The Bog of Murk", kSwamp, 6},
++            {"4. Land of the Livid Dead", kMoor, 4},
++            {"5. Desert of the Knaaren", kKnaar, 7},
++            {"6. The Longest Shortcut", kFlash, 3},
++            {"7. Summit Beyond the Clouds", kMount, 4},
++            {"8. Hoodlum Headquarters", kFact, 5},
++            {"9. Tower of the Leptys", kTower, 4},
++            {"Teensie Highway / Bonus / Minigames", kBonus, 12},
++            {"Menus / Misc", kMenus, 7},
++        };
++        for (const auto& g : groups) {
++          ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.45f, 1.0f), "%s", g.title);
++          for (int i = 0; i < g.count; ++i) {
++            if (i % 4 != 0) ImGui::SameLine();
++            if (ImGui::Button(g.levels[i], ImVec2(145.0f, 30.0f))) {
++              REXLOG_INFO("R3HD-PS4 DEBUG_WARP: button clicked level='{}'", g.levels[i]);
++              rex::r3hd_ps4_lightbar::RequestLevelWarp(g.levels[i]);
++              rex::r3hd_ps4_trophies::RequestToggleOverlay();
++            }
++          }
++          ImGui::Spacing();
++        }
++        ImGui::EndChild();
++        ImGui::EndTabItem();
++      }
++      ImGui::EndTabBar();
++    }
 +  }
 +  ImGui::End();
 +  ImGui::PopStyleVar(4);
@@ -4539,7 +4452,7 @@ index e886a88..264b806 100644
    const AchievementsStyle& style = imgui_drawer()->style().achievements;
  
    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, 40.0f), ImGuiCond_FirstUseEver,
-@@ -58,7 +211,6 @@ void AchievementsOverlayDialog::OnDraw(ImGuiIO& io) {
+@@ -58,7 +342,6 @@ void AchievementsOverlayDialog::OnDraw(ImGuiIO& io) {
      }
      const int total_count = static_cast<int>(achievements.size());
  
@@ -4547,7 +4460,7 @@ index e886a88..264b806 100644
      ImGui::PushStyleColor(ImGuiCol_Text, style.header_text);
      ImGui::Text("%d / %d unlocked", unlocked_count, total_count);
      ImGui::PopStyleColor();
-@@ -74,7 +226,6 @@ void AchievementsOverlayDialog::OnDraw(ImGuiIO& io) {
+@@ -74,7 +357,6 @@ void AchievementsOverlayDialog::OnDraw(ImGuiIO& io) {
      ImGui::Separator();
      ImGui::Spacing();
  
@@ -4555,7 +4468,7 @@ index e886a88..264b806 100644
      ImGui::BeginChild("##achlist", ImVec2(0.0f, 0.0f), false);
      ImDrawList* draw_list = ImGui::GetWindowDrawList();
  
-@@ -84,8 +235,6 @@ void AchievementsOverlayDialog::OnDraw(ImGuiIO& io) {
+@@ -84,8 +366,6 @@ void AchievementsOverlayDialog::OnDraw(ImGuiIO& io) {
  
        ImGui::PushID(static_cast<int>(a.id));
  
@@ -4564,7 +4477,7 @@ index e886a88..264b806 100644
        draw_list->ChannelsSplit(2);
        draw_list->ChannelsSetCurrent(1);
  
-@@ -93,7 +242,6 @@ void AchievementsOverlayDialog::OnDraw(ImGuiIO& io) {
+@@ -93,7 +373,6 @@ void AchievementsOverlayDialog::OnDraw(ImGuiIO& io) {
        const float pad = 4.0f;
        ImGui::Dummy(ImVec2(0.0f, pad * 0.5f));
  
@@ -4572,7 +4485,7 @@ index e886a88..264b806 100644
        ImmediateTexture* icon = GetIcon(a);
        if (icon) {
          ImVec4 tint = is_unlocked ? style.unlocked_icon_tint : style.locked_icon_tint;
-@@ -105,7 +253,6 @@ void AchievementsOverlayDialog::OnDraw(ImGuiIO& io) {
+@@ -105,7 +384,6 @@ void AchievementsOverlayDialog::OnDraw(ImGuiIO& io) {
        }
        ImGui::SameLine();
  
@@ -4580,7 +4493,7 @@ index e886a88..264b806 100644
        ImGui::BeginGroup();
        const char* marker = is_unlocked ? "[*]" : "[ ]";
        const ImVec4& title_color = is_unlocked ? style.unlocked_title : style.locked_title;
-@@ -123,7 +270,6 @@ void AchievementsOverlayDialog::OnDraw(ImGuiIO& io) {
+@@ -123,7 +401,6 @@ void AchievementsOverlayDialog::OnDraw(ImGuiIO& io) {
        ImGui::Dummy(ImVec2(0.0f, pad * 0.5f));
        const float row_end_y = ImGui::GetCursorScreenPos().y;
  
@@ -4588,7 +4501,7 @@ index e886a88..264b806 100644
        if (is_unlocked) {
          draw_list->ChannelsSetCurrent(0);
          const float x0 = ImGui::GetWindowPos().x + 2.0f;
-@@ -141,6 +287,7 @@ void AchievementsOverlayDialog::OnDraw(ImGuiIO& io) {
+@@ -141,6 +418,7 @@ void AchievementsOverlayDialog::OnDraw(ImGuiIO& io) {
    ImGui::End();
  
    ImGui::PopStyleVar(2);
@@ -4597,7 +4510,7 @@ index e886a88..264b806 100644
  
  }  // namespace rex::ui
 diff --git a/src/ui/rex_app.cpp b/src/ui/rex_app.cpp
-index 0b52b8a..53afa9a 100644
+index 0b52b8a..6fe2d9d 100644
 --- a/src/ui/rex_app.cpp
 +++ b/src/ui/rex_app.cpp
 @@ -22,6 +22,9 @@
@@ -4610,7 +4523,45 @@ index 0b52b8a..53afa9a 100644
  #include <rex/ui/overlay/console_overlay.h>
  #include <rex/ui/overlay/debug_overlay.h>
  #include <rex/ui/overlay/settings_overlay.h>
-@@ -469,6 +472,17 @@ void ReXApp::SetupOverlays(rex::ui::Presenter* presenter, rex::ui::ImmediateDraw
+@@ -277,8 +280,11 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
+     if (input_sys) {
+       input_sys->SetActiveCallback([this]() {
+ #if REX_PLATFORM_PS4
+-        // The menus and the game share the DualShock 4, and an app's own windows count too (MGR's L3+R3 menu):
+-        // while one has navigation focus, the buttons belong to it.
++        // Only block game input while an interactive overlay is actually open.
++        // Without this guard, ImGui's NavActive / WantCaptureMouse stays true after
++        // closing the L3+R3 trophy overlay, permanently muting in-game input.
++        if (!debug_overlay_ && !console_overlay_ && !settings_overlay_ && !achievements_overlay_)
++          return true;
+         return rex::ui::ps4::GameReceivesGamepad(imgui_drawer_->GetIO());
+ #else
+         if (!debug_overlay_ && !console_overlay_ && !settings_overlay_ && !achievements_overlay_)
+@@ -412,9 +418,10 @@ bool ReXApp::SetupPresentation() {
+       }
+     }
+     window_->SetPresenter(presenter);
+-  } else if (!graphics_system) {
+-    // Detached mode: the app brings its own renderer and drives its own paint
+-    // loop. ReXApp owns the returned drawer via immediate_drawer_.
++  } else {
++    // Detached mode (including null graphics system with no presenter): the app
++    // brings its own renderer and drives its own paint loop. ReXApp owns the
++    // returned drawer via immediate_drawer_.
+     immediate_drawer_ = OnCreateImmediateDrawer();
+     if (immediate_drawer_) {
+       SetupOverlays(/*presenter=*/nullptr, immediate_drawer_.get());
+@@ -465,10 +472,33 @@ void ReXApp::SetupOverlays(rex::ui::Presenter* presenter, rex::ui::ImmediateDraw
+   rex::ui::RegisterBind("bind_achievements", "F7", "Toggle achievements overlay", [this] {
+     if (achievements_overlay_) {
+       achievements_overlay_.reset();
++      if (imgui_drawer_) {
++        auto& io = imgui_drawer_->GetIO();
++        io.NavActive = false;
++        io.WantCaptureMouse = false;
++        io.WantCaptureKeyboard = false;
++      }
+     } else {
        achievements_overlay_ = CreateAchievementsOverlay();
      }
    });
@@ -4619,6 +4570,12 @@ index 0b52b8a..53afa9a 100644
 +    app_context().CallInUIThreadDeferred([this]() {
 +      if (achievements_overlay_) {
 +        achievements_overlay_.reset();
++        if (imgui_drawer_) {
++          auto& io = imgui_drawer_->GetIO();
++          io.NavActive = false;
++          io.WantCaptureMouse = false;
++          io.WantCaptureKeyboard = false;
++        }
 +      } else {
 +        achievements_overlay_ = CreateAchievementsOverlay();
 +      }
@@ -4628,7 +4585,7 @@ index 0b52b8a..53afa9a 100644
  
    OnCreateDialogs(imgui_drawer_.get());
  }
-@@ -637,6 +651,9 @@ void ReXApp::OnDestroy() {
+@@ -637,6 +667,9 @@ void ReXApp::OnDestroy() {
    rex::ui::UnregisterBind("bind_console");
    rex::ui::UnregisterBind("bind_settings");
    rex::ui::UnregisterBind("bind_achievements");
